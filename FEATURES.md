@@ -1224,6 +1224,17 @@ right):
   is created; the switch just displays it. (RestoreEntity was tried and dropped — 2026-08-01.)
 - Brief PV spikes above the inverter's own `available_max_charging_power` export to grid.
   That's a hardware limit, not the charge-cap software bug.
+- **"Battery control not responding" means the inverter didn't take a write, not that
+  nothing happened** (2026-11-27). The persistent notification fires after 2 consecutive
+  ticks where the driver didn't confirm a command. A command `battery_controller.py`'s own
+  SOC guardrails decline (force-charge at/above `charge_cutoff_pct`, force-discharge at/below
+  the floor) is a *refusal*: it holds self-consumption, sets the switch's `note` to
+  `refused_<action>` / `forced_refused_<action>` with the reason in `last_refused_reason`,
+  logs at INFO, and leaves the failure counter alone (it doesn't add to it or reset it).
+  Before this fix a "force charge" override still running after the battery reached 100%
+  was counted as a failure every tick and raised the alert, and the owner power-cycled a
+  healthy inverter. The flag that tells the two apart is `BatteryController.last_call_refused`,
+  which every command resets. Test: `tests/test_battery_guardrail_refusal.py`.
 
 ---
 

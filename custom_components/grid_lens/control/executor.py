@@ -261,15 +261,7 @@ class ScheduleExecutor:
                     self._status.degraded = False
                     self._status.note = f"forced_{action.value}"
                 else:
-                    self._status.consecutive_apply_failures += 1
-                    self._status.note = f"forced_apply_failed_{action.value}"
-                    _LOGGER.error(
-                        "Forced battery override command (%s @ %.0fW) failed to apply "
-                        "(%d consecutive failure(s))",
-                        action.value, power_w, self._status.consecutive_apply_failures,
-                    )
-                    if self._status.consecutive_apply_failures == _APPLY_FAILURE_NOTIFY_THRESHOLD:
-                        await self._raise_apply_failure_notice(action, power_w)
+                    await self._record_apply_failure(action, power_w, forced=True)
                 return
 
             if self._plan is None:
@@ -308,17 +300,49 @@ class ScheduleExecutor:
                 self._status.degraded = False
                 self._status.note = f"applied_{action.value}"
             else:
-                self._status.consecutive_apply_failures += 1
-                self._status.note = f"apply_failed_{action.value}"
-                _LOGGER.error(
-                    "Battery command (%s @ %.0fW) failed to apply (%d consecutive failure(s))",
-                    action.value, power_w, self._status.consecutive_apply_failures,
-                )
-                if self._status.consecutive_apply_failures == _APPLY_FAILURE_NOTIFY_THRESHOLD:
-                    await self._raise_apply_failure_notice(action, power_w)
+                await self._record_apply_failure(action, power_w, forced=False)
         except Exception as err:  # noqa: BLE001 — a bad tick must not kill the timer
             _LOGGER.error("ScheduleExecutor tick failed: %s", err)
             self._status.note = f"tick_error:{err}"
+
+    async def _record_apply_failure(
+        self, action: BatteryAction, power_w: float, *, forced: bool
+    ) -> None:
+        """Book-keep a False from :meth:`_apply`.
+
+        Two very different things return False, and only one is a fault:
+
+        * **Guardrail refusal** — BatteryController itself declined (SOC at/above the
+          charge cutoff, or at/below the discharge floor) and fell back to
+          self-consumption. The hardware is fine; there is simply nothing to do (e.g. a
+          user's "force charge" override still running after the battery hit 100%).
+          This must NOT count towards the "not responding" alert — on 2026-11-27 exactly
+          that case raised "battery control not responding" and sent the owner off
+          power-cycling a perfectly healthy inverter. The counter is left unchanged
+          (neither bumped nor reset): a refusal proves nothing either way about whether
+          the hardware is taking writes.
+        * **Apply failure** — the driver didn't confirm the write. Counted, and alerted
+          on after ``_APPLY_FAILURE_NOTIFY_THRESHOLD`` in a row (the 2026-10-02 gap).
+        """
+        prefix = "forced_" if forced else ""
+        if getattr(self.bc, "last_call_refused", False):
+            self._status.note = f"{prefix}refused_{action.value}"
+            _LOGGER.info(
+                "%s %s @ %.0fW not applied — declined by SOC guardrail (%s); holding "
+                "self-consumption. Not a hardware fault.",
+                "Forced battery override" if forced else "Planned battery command",
+                action.value, power_w, getattr(self.bc, "last_refused_reason", None),
+            )
+            return
+        self._status.consecutive_apply_failures += 1
+        self._status.note = f"{prefix}apply_failed_{action.value}"
+        _LOGGER.error(
+            "%s (%s @ %.0fW) failed to apply (%d consecutive failure(s))",
+            "Forced battery override command" if forced else "Battery command",
+            action.value, power_w, self._status.consecutive_apply_failures,
+        )
+        if self._status.consecutive_apply_failures == _APPLY_FAILURE_NOTIFY_THRESHOLD:
+            await self._raise_apply_failure_notice(action, power_w)
 
     async def _raise_apply_failure_notice(self, action: BatteryAction, power_w: float) -> None:
         """Surface repeated silent apply failures to the user — this is the gap that let
@@ -336,7 +360,8 @@ class ScheduleExecutor:
                         f"{self._status.consecutive_apply_failures} attempts in a row to "
                         f"command the battery ({action.value} @ {power_w:.0f}W) did not take "
                         "effect on the inverter. The hardware may no longer be following the "
-                        "plan. Check `ha core logs | grep sigenergy_mqtt` for details."
+                        "plan. Check `ha core logs | grep grid_lens` for details "
+                        "(the inverter driver logs under custom_components.grid_lens.inverters)."
                     ),
                 },
                 blocking=True,

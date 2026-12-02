@@ -80,6 +80,12 @@ class BatteryController:
         self.current_power_w: float = 0.0
         self.last_command: Optional[datetime] = None
         self.last_refused_reason: Optional[str] = None
+        # True iff the most recent command was declined by one of THIS controller's own
+        # SOC guardrails (_refuse), not by the hardware. Reset at the start of every
+        # command so a caller reading it right after a False return can tell "battery
+        # full / at floor, nothing to do" apart from "the inverter didn't take the write"
+        # — the executor counts only the latter towards its not-responding alert.
+        self.last_call_refused: bool = False
 
     @property
     def supports_battery_control(self) -> bool:
@@ -90,6 +96,7 @@ class BatteryController:
         self, power_w: float, duration_minutes: Optional[float] = None
     ) -> bool:
         async with self._lock:
+            self.last_call_refused = False
             if not self._require_battery():
                 return False
 
@@ -110,6 +117,7 @@ class BatteryController:
         self, power_w: float, duration_minutes: Optional[float] = None
     ) -> bool:
         async with self._lock:
+            self.last_call_refused = False
             if not self._require_battery():
                 return False
 
@@ -130,6 +138,7 @@ class BatteryController:
 
     async def set_idle(self, duration_minutes: Optional[float] = None) -> bool:
         async with self._lock:
+            self.last_call_refused = False
             if not self._require_battery():
                 return False
             ok = await self.driver.set_idle()
@@ -140,6 +149,7 @@ class BatteryController:
 
     async def set_self_consumption_mode(self) -> bool:
         async with self._lock:
+            self.last_call_refused = False
             self._cancel_expiry_timer()
             if not self._require_battery():
                 return False
@@ -151,6 +161,7 @@ class BatteryController:
     async def restore_normal(self) -> bool:
         """Deadman handback — always attempt, even if unsupported flags are off."""
         async with self._lock:
+            self.last_call_refused = False
             self._cancel_expiry_timer()
             try:
                 ok = await self.driver.restore_normal()
@@ -254,6 +265,7 @@ class BatteryController:
     async def _refuse(self, reason: str) -> bool:
         _LOGGER.warning("BatteryController %s", reason)
         self.last_refused_reason = reason
+        self.last_call_refused = True
         # Fall back to the safe neutral state.
         await self.driver.set_self_consumption_mode()
         self._set_action(BatteryAction.SELF_USE, 0.0)
