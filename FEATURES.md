@@ -2032,7 +2032,7 @@ a bar drops its label text and counter (container query) to give room to the ent
 - **"Plan updates"** — plan-data changes for the install's own state: `plan_updates` rows
   grouped by (date, type, retailer) → keyed `GET /plans/updates/digest`
   (`plans.get_updates_digest`). A group of one keeps its own summary; bigger groups read
-  "ENGIE: 22 plans rates corrected". Tags: New / Rates / Verified / Flagged / Removed, plus
+  "ENGIE: 22 plans rates updated". Tags: New / Rates / Verified / Flagged / Removed, plus
   **Your plan** when the group contains the install's `current_plan` (matched in the
   integration, never sent). "New" is derived from the summary prd_sync's `author` writes
   ("New plan authored…") because the structure PUT always records `corrected` — change
