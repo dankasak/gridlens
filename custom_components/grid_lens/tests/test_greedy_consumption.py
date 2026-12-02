@@ -326,15 +326,80 @@ async def _run_greedy_honours_debounce():
     hass = FakeHass()
     hass.states.set("switch.x", "off")
     c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0,
-                                  min_on_seconds=900, min_off_seconds=900)
+                                  min_on_seconds=900, min_off_seconds=900,
+                                  greedy_min_off_seconds=900)
     await c.apply(0.0, _T0)  # establish off at t0 (first tick)
     c.set_greedy(True)
-    # Free import shows up 5 min later -> wants on, but min_off (15min) not yet elapsed.
+    # Free import shows up 5 min later -> wants on, but greedy_min_off (15min here) not elapsed.
     await c.apply(0.0, _T0 + timedelta(minutes=5), import_rate=0.0)
     assert len(_turn_ons(hass)) == 0
     assert "hold" in c._note
     await c.apply(0.0, _T0 + timedelta(minutes=15), import_rate=0.0)
     assert len(_turn_ons(hass)) == 1
+
+
+async def _run_greedy_short_min_off_default():
+    """Greedy turn-on uses the shorter greedy_min_off (5 min), plan flips keep 15."""
+    hass = FakeHass()
+    hass.states.set("switch.x", "off")
+    c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0)
+    await c.apply(0.0, _T0)
+    c.set_greedy(True)
+    await c.apply(0.0, _T0 + timedelta(minutes=3), import_rate=0.0)
+    assert len(_turn_ons(hass)) == 0          # <5 min: still held
+    await c.apply(0.0, _T0 + timedelta(minutes=5), import_rate=0.0)
+    assert len(_turn_ons(hass)) == 1          # 5 min: greedy may restart
+
+
+async def _run_greedy_off_delay_rides_through_dip():
+    hass = FakeHass()
+    hass.states.set("switch.x", "off")
+    c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0,
+                                  min_on_seconds=0, min_off_seconds=0)
+    c.set_greedy(True)
+    surplus = dict(import_rate=0.5, export_rate=0.0)
+    await c.apply(0.0, _T0, grid_power_w=-3000.0, **surplus)    # greedy on
+    assert len(_turn_ons(hass)) == 1
+    hass.states.set("switch.x", "on")
+    # Dip: importing 1.5kW -> 2000-1500-150=350W < half-bar 1000W, no surplus.
+    for m in (5, 10):
+        await c.apply(0.0, _T0 + timedelta(minutes=m), device_w=2000.0, grid_power_w=1500.0, **surplus)
+        assert len(_turn_offs(hass)) == 0, m
+        assert c.status()["greedy_reason"] == "export_surplus"
+    # Recovery resets the timer...
+    await c.apply(0.0, _T0 + timedelta(minutes=15), device_w=2000.0, grid_power_w=-1500.0, **surplus)
+    await c.apply(0.0, _T0 + timedelta(minutes=20), device_w=2000.0, grid_power_w=1500.0, **surplus)
+    await c.apply(0.0, _T0 + timedelta(minutes=30), device_w=2000.0, grid_power_w=1500.0, **surplus)
+    assert len(_turn_offs(hass)) == 0
+    # ...a sustained 15-min loss finally turns it off.
+    await c.apply(0.0, _T0 + timedelta(minutes=35), device_w=2000.0, grid_power_w=1500.0, **surplus)
+    assert len(_turn_offs(hass)) == 1
+
+
+async def _run_greedy_holding_bar_is_half():
+    hass = FakeHass()
+    hass.states.set("switch.x", "off")
+    c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0,
+                                  min_on_seconds=0, min_off_seconds=0, greedy_off_delay_seconds=0)
+    c.set_greedy(True)
+    surplus = dict(import_rate=0.5, export_rate=0.0)
+    await c.apply(0.0, _T0, grid_power_w=-3000.0, **surplus)
+    hass.states.set("switch.x", "on")
+    # Running at 2000W, grid import 500W -> exporting_w = 2000-500-150 = 1350 >= 1000 (half).
+    await c.apply(0.0, _T0 + timedelta(minutes=5), device_w=2000.0, grid_power_w=500.0, **surplus)
+    assert len(_turn_offs(hass)) == 0
+
+
+async def _run_plan_off_not_delayed_by_greedy_hold():
+    hass = FakeHass()
+    hass.states.set("switch.x", "off")
+    c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0,
+                                  min_on_seconds=0, min_off_seconds=0)
+    c.set_greedy(True)
+    await c.apply(0.0, _T0, import_rate=0.5, export_rate=0.0, grid_power_w=-3000.0)
+    hass.states.set("switch.x", "on")
+    await c.set_override(False, _T0 + timedelta(minutes=1))
+    assert len(_turn_offs(hass)) == 1          # override off is immediate
 
 
 def test_status_reports_greedy_state():
@@ -362,7 +427,8 @@ async def _run_status_reports_greedy_reason():
     hass = FakeHass()
     hass.states.set("switch.x", "off")
     c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0,
-                                 min_on_seconds=0, min_off_seconds=0)
+                                 min_on_seconds=0, min_off_seconds=0,
+                                 greedy_off_delay_seconds=0)
     c.set_greedy(True)
     assert c.status()["greedy_reason"] is None
 
@@ -445,7 +511,8 @@ async def _run_status_reports_no_grid_power_block():
     hass = FakeHass()
     hass.states.set("switch.x", "off")
     c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0,
-                                 min_on_seconds=0, min_off_seconds=0)
+                                 min_on_seconds=0, min_off_seconds=0,
+                                 greedy_min_off_seconds=0)
     c.set_greedy(True)
     # Export is free, but there is no grid reading at all.
     await c.apply(0.0, _T0, export_rate=0.0, grid_power_w=None)
@@ -808,6 +875,10 @@ if __name__ == "__main__":
         ("greedy_ignores_schedule_when_flag_off", lambda: _run_async(_run_greedy_ignores_schedule_when_flag_off)),
         ("override_suppresses_greedy", lambda: _run_async(_run_override_suppresses_greedy)),
         ("greedy_honours_debounce", lambda: _run_async(_run_greedy_honours_debounce)),
+        ("greedy_short_min_off_default", lambda: _run_async(_run_greedy_short_min_off_default)),
+        ("greedy_off_delay_rides_through_dip", lambda: _run_async(_run_greedy_off_delay_rides_through_dip)),
+        ("greedy_holding_bar_is_half", lambda: _run_async(_run_greedy_holding_bar_is_half)),
+        ("plan_off_not_delayed_by_greedy_hold", lambda: _run_async(_run_plan_off_not_delayed_by_greedy_hold)),
         ("status_reports_greedy_state", test_status_reports_greedy_state),
         ("surplus_bar_scales_with_covered_span", test_surplus_bar_scales_with_covered_span),
         ("status_reports_greedy_reason", lambda: _run_async(_run_status_reports_greedy_reason)),

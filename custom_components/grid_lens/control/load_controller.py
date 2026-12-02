@@ -112,6 +112,8 @@ class DeferrableLoadController:
         max_w: float,
         min_on_seconds: float = 900.0,
         min_off_seconds: float = 900.0,
+        greedy_min_off_seconds: float = 300.0,
+        greedy_off_delay_seconds: float = 900.0,
         on_fraction: float = 0.5,
         on_floor_w: float = 50.0,
         climate_on_mode: str = "",
@@ -131,6 +133,16 @@ class DeferrableLoadController:
         self.max_w = max(0.0, float(max_w))
         self.min_on = float(min_on_seconds)
         self.min_off = float(min_off_seconds)
+        # Greedy asymmetry (2026-12-02, Daikin sat off 15+ min after a cloud dip):
+        #  - turning ON because greedy wants it waits only this long after the last off
+        #    (plan-driven flips keep min_off). Still protects a compressor from rapid restarts.
+        #  - turning OFF a device that greedy turned on requires the greedy condition to have
+        #    been continuously lost for this long. Brief PV dips ride through instead of
+        #    costing a full off + min_off cycle. Never delays plan/override/SOC-cutoff offs.
+        self.greedy_min_off = float(greedy_min_off_seconds)
+        self.greedy_off_delay = float(greedy_off_delay_seconds)
+        self._on_by_greedy = False
+        self._greedy_lost_since: Optional[datetime] = None
         self.on_fraction = float(on_fraction)
         self.on_floor_w = float(on_floor_w)
         # Only consulted for a climate.* entity that doesn't support climate.turn_on/off
@@ -230,6 +242,7 @@ class DeferrableLoadController:
         device_w: float = 0.0,
         discharge_w: float = 0.0,
         battery_needs_priority: bool = False,
+        holding: bool = False,
     ) -> bool:
         """True if Greedy Consumption says "on" right now, independent of the plan.
 
@@ -316,7 +329,12 @@ class DeferrableLoadController:
                 # solar surplus); *charging* is never credited, same reasoning. The bias
                 # matches the manager's for the same undershoot-over-chatter reason.
                 exporting_w = max(0.0, device_w - (grid_power_w + discharge_w) - _EXPORT_BIAS_W)
-                if self.max_w > 0.0 and exporting_w >= self._export_surplus_threshold_w():
+                # holding=True: device is already running because of greedy, so judge it
+                # against half the start bar — a partial shortfall the battery/grid can
+                # cover isn't a reason to stop (start bar stays full so we never START
+                # without genuinely enough surplus).
+                bar = self._export_surplus_threshold_w() * (0.5 if holding else 1.0)
+                if self.max_w > 0.0 and exporting_w >= bar:
                     self._greedy_reason = "export_surplus"
                     self._greedy_blocked = None
                     return True
@@ -429,6 +447,7 @@ class DeferrableLoadController:
         greedy_on = self._greedy_wants_on(
             import_rate, export_rate, grid_power_w, schedule_allows,
             min_export_price, device_w, discharge_w, battery_needs_priority,
+            holding=bool(self._commanded and self._on_by_greedy),
         )
         plan_on = self.desired_on(planned_w)
         if plan_on and self._greedy_reason is not None:
@@ -441,6 +460,18 @@ class DeferrableLoadController:
         want_on = greedy_on or plan_on
         tag = "_greedy" if self._greedy_reason else ""
 
+        # Off-delay: greedy started this run and has lost its condition (plan doesn't want
+        # it) — keep it on until the loss has lasted greedy_off_delay.
+        if self._commanded and self._on_by_greedy and not want_on:
+            if self._greedy_lost_since is None:
+                self._greedy_lost_since = now
+            if (now - self._greedy_lost_since).total_seconds() < self.greedy_off_delay:
+                self._note = "holding_on_greedy_dip"
+                self._greedy_reason = "export_surplus"  # still running on greedy's account
+                return
+        else:
+            self._greedy_lost_since = None
+
         # First tick: establish a known state regardless of debounce.
         if self._commanded is None:
             await self._command(want_on, now, tag=tag)
@@ -448,7 +479,10 @@ class DeferrableLoadController:
 
         if want_on != self._commanded:
             held = (now - self._changed_at).total_seconds() if self._changed_at else 1e9
-            min_hold = self.min_on if self._commanded else self.min_off
+            if self._commanded:
+                min_hold = self.min_on
+            else:
+                min_hold = self.greedy_min_off if tag else self.min_off
             if held < min_hold:
                 self._note = f"hold_{'on' if self._commanded else 'off'}_debounce"
                 return
@@ -514,6 +548,8 @@ class DeferrableLoadController:
             self._note = f"command_error:{err}"
             return False
         self._commanded = want_on
+        self._on_by_greedy = bool(want_on and tag)
+        self._greedy_lost_since = None
         if reset_timer:
             self._changed_at = now
         self._note = f"commanded_{'on' if want_on else 'off'}{tag}"

@@ -1616,6 +1616,15 @@ people fighting over one switch.
 - **Debounce** — minimum on-time and off-time (default 15 min each) so a borderline signal
   doesn't chatter a physical relay. A *drift re-assert* (hardware moved away from what we
   commanded) is deliberately **not** debounced — it restores existing intent.
+- **Greedy asymmetry (2026-12-02)** — on/off loads only. A *greedy* turn-on waits just
+  `greedy_min_off` (5 min) after the last off, not the full 15 (a compressor still gets
+  protection). A device greedy turned on stays on until the greedy condition has been
+  continuously lost for `greedy_off_delay` (15 min = three 5-min ticks; any good tick resets
+  it), and while running it only needs half its rated draw as spare export (start bar stays
+  full). Plan-driven offs, overrides and the SOC cutoff are never delayed. Status note
+  while riding a dip: `holding_on_greedy_dip`. Origin: a cloud dip turned the Daikin off,
+  then min_off kept it off 15+ min after surplus returned. Constants are constructor
+  defaults in `load_controller.py`, not yet user-configurable.
 - **Deadman = leave as-is.** On disable, HA stop, or a stale plan, a load is **never** forced
   off — GridLens just stops driving it. Cutting a real appliance mid-cycle has more
   real-world consequence than reverting an inverter mode.
