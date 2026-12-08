@@ -593,6 +593,18 @@ def consolidate_deferrable_schedule(
                 # resolution) has a tighter per-slot cap than cap_kwh, so moving a
                 # full slot's energy into it would overfill; leave those as solved.
                 if (float(mask[t]) >= 1.0 if mask else True) and t not in protected
+                # Battery-discharge slots stay exactly as solved. _reprice_slot holds
+                # charge/discharge fixed, so moving def_i OUT of a slot whose discharge
+                # was funding it turns that discharge into grid export — a battery
+                # sale the LP never chose (it valued below-floor export at $0 and was
+                # discharging into the device). The cost check can't see it: moving
+                # the energy between two equally-priced export slots is a $0 "tie".
+                # Found live 2026-12-08: the LP planned slot 0 as EV charging from
+                # solar + 1.3 kWh of battery with zero export; this pass moved the EV
+                # draw to 11:30 and the plan dispatched as a forced battery-first
+                # discharge into a 3c FiT (below the user's 5c floor), which on
+                # Sigenergy also curtailed ~4.5 kW of PV.
+                and float(schedule[t].get('discharge_kwh', 0.0) or 0.0) <= 1e-6
             ]
             _consolidate_device_day(
                 schedule, i, eligible, cap_kwh,

@@ -2190,6 +2190,13 @@ more. Today:
   draw" constraint; `consolidate_deferrable_schedule`'s slot-fragmentation cleanup treats a
   slot's existing bonus as capacity already spoken for, so it can't push the total past the
   rating either). Plan comparison never sets `bonus_value`.
+- **Consolidation never touches a battery-discharge slot (2026-12-08).** The bonus makes the
+  LP happy to run a device in the morning off solar + battery (refilled later from $0
+  spill). `_reprice_slot` holds charge/discharge fixed, so moving that device's `def_i` out
+  of such a slot to an equally-priced later one turned the discharge into a grid export the
+  LP never planned — a $0 "tie" to the cost check — which then dispatched as a forced
+  discharge. Slots with `discharge_kwh > 0` are now excluded from `eligible` in
+  `consolidate_deferrable_schedule`, both as source and destination.
 - The bonus is folded straight into `DispatchInterval.deferrable_w` — the device's real
   commanded power already includes it, so `LoadControlManager` doesn't need to separately
   add anything in for either the on/off path (`desired_on(planned_w)`) or the modulating
@@ -2470,6 +2477,14 @@ export-surplus bar (condition 2) on its next 5-minute tick — both widen from `
 `≤ this`. Set it aggressively (e.g. 5c when the plan shows a day of 3c export) and a
 Greedy-enabled load with Forecast Surplus on will start early off the battery rather than
 wait for the spill; set it to 0 and every bar reverts to `≤ $0`.
+
+**It also gates forced discharge (2026-12-08).** A discharge slot whose export rate is below
+the floor never counts as battery export (`advisory/planner.py::_export_w` returns 0), so the
+executor runs it as self-consumption instead of a forced battery-first discharge. The LP
+values that export at $0, so it can never be the reason for the discharge — forcing it only
+sells stored energy below what the user said it's worth, and on Sigenergy the battery-first
+mode also throttles PV to make room (09:15 that day: PV 5.6 → 0.7 kW in one tick while the
+battery sold at 3c under a 5c floor). Paid windows at/above the floor are unaffected.
 
 **When it's offered.** Created when the install has a battery **or** at least one deferrable
 load (`number.py::async_setup_entry`) — so a battery-less house with a Greedy-enabled pool

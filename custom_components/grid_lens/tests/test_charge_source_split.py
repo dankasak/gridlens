@@ -648,6 +648,29 @@ def test_planner_export_capped_at_total_discharge():
     assert round(export_w, 1) == round(power_w, 1) == 2_000.0, (export_w, power_w)
 
 
+def test_planner_below_floor_export_never_forces_discharge():
+    """2026-12-08: a 3c FiT slot under a 5c Minimum Export Price planned 0.75 kWh of
+    battery export. The LP values that export at $0, so it must not become a forced
+    battery-first discharge (on Sigenergy that also curtailed ~4.5 kW of PV)."""
+    p = AdvisoryPlanner(optimizer=None, min_export_price=0.05)
+    step = {"charge_kwh": 0.0, "discharge_kwh": 0.746, "import_kwh": 0.0,
+            "load_kwh": 0.308, "deferrable_kwh": 0.865, "export_kwh": 2.975,
+            "export_rate": 0.03}
+    action, _power, _grid, export_w = p._classify(step, dt_h=0.5)
+    assert action == BatteryAction.DISCHARGE
+    assert export_w == 0.0, export_w
+
+
+def test_planner_at_or_above_floor_export_still_forces_discharge():
+    """The paid evening window (28c >= 5c floor) keeps its forced discharge."""
+    p = AdvisoryPlanner(optimizer=None, min_export_price=0.05)
+    step = {"charge_kwh": 0.0, "discharge_kwh": 5.0, "import_kwh": 0.0,
+            "load_kwh": 0.6, "deferrable_kwh": 0.0, "export_kwh": 4.4,
+            "export_rate": 0.28}
+    _action, _power, _grid, export_w = p._classify(step, dt_h=0.5)
+    assert round(export_w, 1) == 8_800.0, export_w
+
+
 # ------------------------------------------ soft terminal-SOC valuation (Defect 2)
 class _Bundle:
     def __init__(self, export_rate):

@@ -574,7 +574,33 @@ def test_bonus_is_treated_as_already_occupied_capacity():
           f"got {[r['deferrable_per_device'][0] for r in schedule]}")
 
 
+def test_battery_discharge_slot_keeps_its_deferrable_energy():
+    """2026-12-08 live case: the LP ran an EV in slot 0 from solar + 1.33 kWh of battery
+    discharge with zero export. Moving that EV energy to a later equally-priced (3c)
+    export slot is a $0 'tie' to the cost check, but holding discharge fixed turned the
+    battery's output into a 3.84 kWh grid export the LP never planned. A discharging
+    slot must be left as solved."""
+    dev = [{'max_kw': 7.68, 'daily_kwh': 3.84, 'hour_mask': None}]
+    s0 = _row(export_kwh=0.0, export_rate=0.03, import_rate=0.2163, defer=[3.84],
+              solar_kwh=3.402, load_kwh=0.888)
+    s0['discharge_kwh'] = 1.326
+    later = [
+        _row(export_kwh=4.0, export_rate=0.03, import_rate=0.2163, defer=[0.0],
+             solar_kwh=6.5, load_kwh=0.6),
+        _row(export_kwh=4.0, export_rate=0.03, import_rate=0.2163, defer=[0.0],
+             solar_kwh=6.5, load_kwh=0.6),
+    ]
+    schedule = [s0] + later
+    consolidate_deferrable_schedule(schedule, dev, dt=0.5, slots_per_day=48)
+    check("discharging slot keeps its EV energy",
+          abs(schedule[0]['deferrable_per_device'][0] - 3.84) < 1e-9,
+          f"got {schedule[0]['deferrable_per_device'][0]}")
+    check("discharging slot gains no export",
+          schedule[0]['export_kwh'] < 1e-9, f"got {schedule[0]['export_kwh']}")
+
+
 if __name__ == "__main__":
+    test_battery_discharge_slot_keeps_its_deferrable_energy()
     test_fragmented_zero_cost_slots_get_consolidated()
     test_never_increases_cost_across_different_priced_slots()
     test_rejects_move_that_would_raise_cost()

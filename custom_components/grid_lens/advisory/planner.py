@@ -439,7 +439,21 @@ class AdvisoryPlanner:
         = export_kwh capped at the slot's total discharge energy (the battery can't sell
         more than it discharges), converted to average power. Floored to 0 when at/below
         the classification threshold so float noise never fabricates a forced discharge.
+
+        0 when the slot's export rate is below the Minimum Export Price: the LP values
+        that export at $0 (r_exp_priced), so it can never be the *reason* for a
+        discharge, and forcing a battery-first discharge to chase it only sells stored
+        energy for less than the user said it's worth (and, on inverters whose forced
+        mode throttles PV to make room — Sigenergy's battery-first mode — also curtails
+        free solar). The slot still runs as self-consumption, which covers real load.
         """
+        export_rate = step.get("export_rate")
+        if (
+            self.min_export_price > 0
+            and export_rate is not None
+            and float(export_rate) < self.min_export_price
+        ):
+            return 0.0
         export_kwh = float(step.get("export_kwh", 0.0))
         export_kwh = min(max(0.0, export_kwh), discharge_kwh)
         if export_kwh <= self.threshold * dt_h:
