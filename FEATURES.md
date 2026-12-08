@@ -2201,7 +2201,12 @@ more. Today:
   commanded power already includes it, so `LoadControlManager` doesn't need to separately
   add anything in for either the on/off path (`desired_on(planned_w)`) or the modulating
   30 s loop (`_modulation_target_w`'s `plan_w`). `DispatchInterval.bonus_w` carries the
-  bonus-only portion separately, purely for observability.
+  bonus-only portion separately, purely for observability. **The `planned_dispatch`
+  sensor's `trajectory[].defer_N` likewise includes the bonus (2026-12-08)** — it's what
+  every card plots and what the advisory card's on/off timeline judges; `bonus_N` (written
+  only where non-zero) is the bonus-only breakdown. Before, `defer_N` was base-plan only, so
+  a bonus-only slot (e.g. topping the EV to its SOC ceiling from the battery at 23:30, the
+  last day-0 slot) showed as an unexplained battery discharge with no device series.
 - `LoadControlManager._bonus_attribution()` derives display-only
   `greedy_reason="forecast_surplus"` / `forecast_target_w` / `forecast_free_kwh` /
   `forecast_needed_kwh` from the live bonus and republishes them under the SAME attribute

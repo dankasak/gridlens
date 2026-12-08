@@ -210,10 +210,16 @@ class AdvisoryPlanner:
                 "credit": round(step.get("export_credit", 0.0), 4),   # $ earned selling
             }
             # One key per deferrable device (defer_0, defer_1, …) so the card can plot
-            # them as separate series.
+            # them as separate series. INCLUDES the LP bonus, exactly like deferrable_w
+            # above — defer_j is "what this device will actually draw", which is what every
+            # card plots/recommends from. Publishing only the base plan here hid bonus-only
+            # slots entirely: the battery visibly discharged ~2 kWh into the EV with no EV
+            # series on the chart (2026-12-08). bonus_j below is the bonus-only breakdown.
             per_dev = step.get("deferrable_per_device", []) or []
             for j in range(len(defer_names)):
-                row[f"defer_{j}"] = round(per_dev[j], 3) if j < len(per_dev) else 0.0
+                base = float(per_dev[j]) if j < len(per_dev) else 0.0
+                bon = float(bonus_per_dev[j]) if j < len(bonus_per_dev) else 0.0
+                row[f"defer_{j}"] = round(base + bon, 3)
             # Predicted per-device SOC (%) — present only on day-0 slots of a device that
             # has an SOC model (soc_capacity_kwh + a live reading), so the power chart can
             # draw its own SOC curve on the right axis and stop it at the end of day 0.
