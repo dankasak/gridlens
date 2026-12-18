@@ -91,6 +91,15 @@ _LOGGER = logging.getLogger(__name__)
 _CLIMATE_FEATURE_TURN_ON = 256
 _CLIMATE_FEATURE_TURN_OFF = 128
 
+# Debounce holds are compared against tick times that jitter. The 5-min tick fires a few
+# hundred ms (sometimes seconds) after the minute, and ``_changed_at`` records that late
+# fire time. A tick exactly min_hold later can therefore measure 899.7s against a 900s
+# hold and wait one more full interval. This made the 15-minute hold 20 minutes about half
+# the time (2026-12-18: pool off at 09:20:00.32 stayed off through the 09:35 tick while
+# the plan wanted it on, and only came on at 09:40). The slack absorbs that jitter. It is
+# far smaller than a 5-minute tick, so it can never shorten a hold by a whole interval.
+_DEBOUNCE_TICK_SLACK_S = 30.0
+
 # Canonical home for this constant — LoadControlManager._modulation_target_w's live
 # export-surplus term imports it from here rather than keeping its own copy, so the two
 # independent evaluations of "is the export surplus big enough" can't drift apart on the
@@ -483,7 +492,7 @@ class DeferrableLoadController:
                 min_hold = self.min_on
             else:
                 min_hold = self.greedy_min_off if tag else self.min_off
-            if held < min_hold:
+            if held + _DEBOUNCE_TICK_SLACK_S < min_hold:
                 self._note = f"hold_{'on' if self._commanded else 'off'}_debounce"
                 return
             await self._command(want_on, now, tag=tag)

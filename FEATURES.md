@@ -1615,7 +1615,11 @@ people fighting over one switch.
   noise never counts.
 - **Debounce** — minimum on-time and off-time (default 15 min each) so a borderline signal
   doesn't chatter a physical relay. A *drift re-assert* (hardware moved away from what we
-  commanded) is deliberately **not** debounced — it restores existing intent.
+  commanded) is deliberately **not** debounced — it restores existing intent. The hold is
+  compared with 30 s of slack (`_DEBOUNCE_TICK_SLACK_S`), because tick fire times jitter.
+  Without it, a hold stamped 0.3 s late measured 899.7 s at the tick exactly 15 min later
+  and waited a further 5-min interval (2026-12-18, pool stayed off at 09:35 with the plan
+  wanting it on).
 - **Greedy asymmetry (2026-12-02)** — on/off loads only. A *greedy* turn-on waits just
   `greedy_min_off` (5 min) after the last off, not the full 15 (a compressor still gets
   protection). A device greedy turned on stays on until the greedy condition has been

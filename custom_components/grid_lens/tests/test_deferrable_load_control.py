@@ -225,6 +225,22 @@ async def _run_debounce_min_off():
     assert len(_turn_ons(hass)) == 1
 
 
+async def _run_debounce_tolerates_tick_jitter():
+    """Regression 2026-12-18: the off was stamped 0.32s after its tick, and the tick 15 min
+    later fired only 0.05s after the minute. That measured 899.73s against a 900s hold, so
+    the load stayed off for a whole extra 5-min interval while the plan wanted it on."""
+    hass = FakeHass()
+    hass.states.set("switch.x", "on")
+    c = DeferrableLoadController(hass, name="X", switch_entity_id="switch.x", max_w=2000.0,
+                                 min_on_seconds=900, min_off_seconds=900)
+    await c.apply(0.0, _T0 + timedelta(seconds=0.32))     # off, stamped late
+    hass.states.set("switch.x", "off")
+    await c.apply(1500.0, _T0 + timedelta(minutes=10, seconds=0.05))  # genuinely early -> hold
+    assert len(_turn_ons(hass)) == 0
+    await c.apply(1500.0, _T0 + timedelta(minutes=15, seconds=0.05))  # on-time tick -> on
+    assert len(_turn_ons(hass)) == 1, "tick jitter pushed the hold past its own interval"
+
+
 async def _run_drift_reassert():
     hass = FakeHass()
     hass.states.set("switch.x", "off")
@@ -429,6 +445,7 @@ if __name__ == "__main__":
         ("transition_economy", lambda: _run_async(_run_transition_economy)),
         ("debounce_min_on", lambda: _run_async(_run_debounce_min_on)),
         ("debounce_min_off", lambda: _run_async(_run_debounce_min_off)),
+        ("debounce_tolerates_tick_jitter", lambda: _run_async(_run_debounce_tolerates_tick_jitter)),
         ("drift_reassert", lambda: _run_async(_run_drift_reassert)),
         ("soc_cutoff_bypasses_min_on_debounce", lambda: _run_async(_run_soc_cutoff_bypasses_min_on_debounce)),
         ("soc_cutoff_yields_to_override", lambda: _run_async(_run_soc_cutoff_yields_to_override)),
