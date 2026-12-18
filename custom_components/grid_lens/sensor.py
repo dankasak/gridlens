@@ -95,6 +95,12 @@ async def async_setup_entry(
         from .shade_correction import ShadeCorrectedForecastPowerSensor
         sensors.append(ShadeCorrectedForecastPowerSensor(shade_coordinator, entry))
 
+    # 5-day solar outlook for the Power Flow card's solar popup (solar_outlook.py). Always
+    # created: with shade correction off it reports the provider's own numbers, and with no
+    # detailedForecast-shaped entity at all it is simply unavailable.
+    from .solar_outlook import SolarOutlookSensor
+    sensors.append(SolarOutlookSensor(hass, entry))
+
     async_add_entities(sensors)
 
 

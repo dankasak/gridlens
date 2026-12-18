@@ -1331,13 +1331,20 @@ class LoadControlManager:
         Deliberately does NOT force a write: the ceiling only bounds what the next fast tick
         may command, and that tick is at most MODULATION_INTERVAL_SECONDS away. Routing every
         setpoint write through the one loop keeps the write-economy rules unbypassable — a
-        user dragging the slider would otherwise generate a write per pixel."""
+        user dragging the slider would otherwise generate a write per pixel.
+
+        Exception: under Force On the fast tick is hands-off, so the ceiling would never
+        land at all — the controller re-issues Force On once against the new ceiling
+        (``reapply_force_on``; found live 2026-12-18)."""
         if index not in self._modulating:
             return False
         c = self.controllers.get(index)
         if c is None:
             return False
         c.set_current_cap_a(amps)
+        reapply = getattr(c, "reapply_force_on", None)
+        if reapply is not None:
+            await reapply()
         self._notify(index)
         return True
 

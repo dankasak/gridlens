@@ -1073,6 +1073,35 @@ async def _run_cap_below_floor_commands_zero():
     assert _values(hass) == [0.0]                   # no feasible non-zero current
 
 
+async def _run_cap_change_under_force_on_lands_immediately():
+    """Found live 2026-12-18: under Force On modulate() is hands-off, so a max-current change
+    used to wait for a tick that never writes — the Wattpilot sat at 32 A against a 20.5 A
+    cap. The change must re-issue Force On once, without re-pressing start on a plain amps
+    change, and press stop/start only when the cap crosses the 6 A floor."""
+    hass = FakeHass()
+    _evse(hass, mx=32)
+    c = _mk(hass, start_button_entity_id="button.start", stop_button_entity_id="button.stop")
+    await c.set_override(True, _T0)
+    assert _values(hass) == [32.0]
+    assert len(_presses(hass, "button.start")) == 1
+    c.set_current_cap_a(20.0)
+    assert await c.reapply_force_on() is True
+    assert _values(hass) == [32.0, 20.0]
+    assert len(_presses(hass, "button.start")) == 1, "re-pressed start on an amps change"
+    c.set_current_cap_a(3.0)                        # below the floor: no deliverable current
+    await c.reapply_force_on()
+    assert len(_presses(hass, "button.stop")) == 1
+    c.set_current_cap_a(16.0)                       # back above it: start again
+    await c.reapply_force_on()
+    assert len(_presses(hass, "button.start")) == 2
+    assert _values(hass)[-1] == 16.0
+    # Auto / Force Off: never writes — the fast tick (or nothing) owns those.
+    await c.set_override(None, _T0)
+    n = len(hass.services.calls)
+    assert await c.reapply_force_on() is False
+    assert len(hass.services.calls) == n
+
+
 # ================================================================= state readback
 def test_actual_state_reads_setpoint_not_switch():
     hass = FakeHass()
@@ -2191,6 +2220,7 @@ if __name__ == "__main__":
         ("current_cap_narrows", lambda: _run_async(_run_current_cap_narrows_envelope)),
         ("cap_zero_means_unknown", lambda: _run_async(_run_cap_zero_means_unknown_not_zero_allowed)),
         ("cap_below_floor_is_zero", lambda: _run_async(_run_cap_below_floor_commands_zero)),
+        ("cap_change_under_force_on", lambda: _run_async(_run_cap_change_under_force_on_lands_immediately)),
         # readback / greedy / identity
         ("actual_state_reads_setpoint", test_actual_state_reads_setpoint_not_switch),
         ("export_bar_min_vs_max", lambda: _run_async(_run_export_surplus_bar_is_min_for_modulating)),

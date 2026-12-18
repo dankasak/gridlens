@@ -1125,6 +1125,25 @@ slides through the seasons rather than remembering last winter's curve.
 `advisory/forecast.py` (`ForecastProvider.shade_factors`), `advisory/coordinator.py`
 (`_shade_factors`).
 
+**5-day solar outlook (added 2026-12-18).** `sensor.*_solar_outlook` (`solar_outlook.py`) is
+**always created**, whether or not shade correction is on. Its state is the adjusted kWh total
+over 5 days. Attribute `days` is one entry per local day: `kwh` (adjusted), `raw_kwh`,
+`p10_kwh`/`p90_kwh` (adjusted; null without Solcast percentiles), `peak_kw`, `periods`
+(0 = no forecast rows for that day) and `curve_kw` (adjusted, one value per forecast period).
+Other attributes: `shade_applied`, `forecast_entities`, and `solar_outlook: true`, which is
+the card's discovery key.
+- **Adjusted** is the same multiplication `ForecastProvider.build()` does: per-period
+  `pv_estimate` × `hourly_factors[local hour]`.
+- **Forecast rows** come from any entity with a `detailedForecast` list (found by shape,
+  covering Solcast's today through day_7) and are merged by `period_start`. Note that the
+  optimiser itself still reads only the two default Solcast ids.
+- **Period length** is inferred from the rows; days are bucketed by local date.
+- **Refresh**: every 15 min. `days` is excluded from the recorder.
+- **Display**: the Power Flow card's solar popup (§10).
+
+Tests: `tests/test_solar_outlook.py`. Cross-checked live: the raw totals equal Solcast's own
+day-sensor states to 0.01 kWh.
+
 **Verification.** Live-tested 2026-09-23 on this install (real tree shading, factors
 learned as low as 0.18 at 7am and 0.35 at 5pm from 28-30 matched days) — entity renders
 correctly, `sensor.*_planned_dispatch`'s `sources.shade_correction_applied` confirms the
@@ -1601,6 +1620,7 @@ people fighting over one switch.
 |---|---|---|
 | `switch.*_<device>_control` | **OFF** | Master: GridLens drives this load. |
 | `select.*_<device>_override` | Auto | **Force On / Force Off / Auto** — a direct human command. |
+| `grid_lens.set_load_override` (service) | — | Same three options on that select, plus optional `duration_minutes` (≤ 1440): the override reverts to Auto when it runs out. Added 2026-12-18. |
 | `switch.*_<device>_greedy_consumption` | **OFF** | See §7. |
 | `switch.*_<device>_greedy_respects_schedule` | **OFF** | See §7. |
 | `switch.*_<device>_greedy_forecast_surplus` | **OFF** | See §7. |
@@ -1608,6 +1628,16 @@ people fighting over one switch.
 
 **Files:** `control/load_control_manager.py` (lifecycle, tick, entitlement),
 `control/load_controller.py` (per-device decision + actuation).
+
+**Timed overrides (2026-12-18).** The expiry lives on the override select (`select.py`), not
+the controller: it publishes `override_until` (UTC ISO, null when untimed) and restores from
+it. An expiry that passed while HA was down restores as **Auto**, never as the old Force — a
+Force On that outlived its timer would charge an EV at full grid rate indefinitely. A plain
+`select.select_option` is always indefinite and cancels a pending expiry; a newer timed
+request replaces an older one. `override_until` being *present* is the feature flag the
+Power Flow card's EV popup uses before offering timed chips (an older integration has no
+expiry, and a timer held in the browser would die with the tab). Tests:
+`tests/test_timed_override.py`.
 
 **Design**
 - **On/off threshold** — the LP's per-device power is continuous, so "on" = the plan
@@ -1690,6 +1720,17 @@ required for every controllable load until 2026-09-10, contradicting this design
 **Entities:** all of §6's, plus `number.*_<device>_max_current` — a user ceiling on the
 current GridLens may command. Defaults to the hardware max (unrestricted out of the box);
 `RestoreEntity`, because it's durable user intent with no deadman that clears it.
+
+**⚠ A max-current change under Force On re-applies Force On at once (fixed 2026-12-18).** The
+ceiling normally only bounds the next 30 s fast tick, but `modulate()` returns early under any
+override, so a change made while Force On was active never reached the charger at all —
+found live: 20.5 A set, Wattpilot left at 32 A. `LoadControlManager.set_current_cap_a` now
+calls `ModulatingLoadController.reapply_force_on()`: one setpoint write per user change,
+start/stop pressed only if the new ceiling crosses the floor. Force Off and Auto are
+unaffected (Auto already picked it up on the next tick). A Force On *restored* across a
+restart is still not re-actuated (leave-as-is), so until the ceiling is touched again
+`commanded_w` reads 0 there. `tests/test_modulating_load_control.py`
+`cap_change_under_force_on`.
 
 **Files:** `control/modulating_controller.py` (`ModulatingLoadController`, a subclass of
 `DeferrableLoadController` so override/greedy/debounce behaviour is shared, not forked),
@@ -3526,6 +3567,73 @@ resolution / chip-vs-select threshold / per-axis service+field / dual-setpoint c
 clamping). The fixtures' fan, swing and horizontal-swing option lists are this install's real
 ones verbatim, including all 26 horizontal positions — tidying them up would delete the case
 `AC_CHIP_MAX` exists for.
+
+**Load popup: pool pump, hot water, any on/off load** (added 2026-12-18, both layouts).
+`_devPanelKind()` returns `'load'` for every deferrable load that isn't modulating and isn't
+`climate.*` (aircon units stay on the dragon's overlay). Tapping the node opens
+`_loadOverlayHtml()`, which has:
+- **Header**: running kW or Off.
+- **Controls**: Off / Run now / Auto, and "Run now for" (the timed override, §6). These rows
+  are shared with the EV popup through `_devCtlRowHtml` and `_devForRowHtml`, and the wording
+  is per kind: "Running now" / "Held off", never "Charging".
+- **Plan, next 24 h**: a 48-cell strip plus run ranges, from the trajectory's per-device
+  `defer_<i>` kWh, where i is the load's index in `deferrable_sensor_ids`. A slot counts as a
+  run at ≥10% of a full slot at rated kW, so LP dust doesn't paint. The EV popup shows the same
+  strip as its charging plan.
+- **How much**: Today Boost (kWh, shown as ≈ hours at `max_kw`) and Daily Target % steppers,
+  each debounced 700 ms into one write.
+- **Greedy Consumption**: chips for whichever of the three toggles exist.
+
+**Entity discovery**:
+- Daily Target: `daily_target_scope: 'device'`.
+- Greedy: `role` plus `switch` == join key.
+- Today Boost has no role attribute. It is the load's kWh number that carries none of the
+  role keys. Fragile if a fourth kWh number per load is ever added: give Today Boost a role
+  attribute then.
+
+`max_kw` was added to `_resolveDeferLoads()`'s allowlist. Tested in
+`test_powerflow_device_panel.mjs` (44 assertions in that file now). Not yet clicked through
+in a browser.
+
+**Solar outlook popup** (added 2026-12-18, both layouts). Tapping the Solar node shows the
+next five days from `sensor.*_solar_outlook` (§3a). Each row has the day, the adjusted
+30-min curve, a bar for adjusted kWh with a faint bar for the raw forecast behind it, the
+adjusted kWh, the raw forecast figure and the p10–p90 range. Every row shares one scale, so a
+bigger bar is genuinely a bigger day. With shade correction off there's no ghost bar, and the
+header says "forecast as published". The node is only tappable when the outlook sensor exists.
+It uses the device popup's slot and plumbing with the reserved key `SOLAR_PANEL_KEY`; the
+logic is `_solarOverlayHtml()`/`_solarSig()`. Tested in `test_powerflow_device_panel.mjs`.
+Not yet clicked through in a browser.
+
+**EV charger device popup** (added 2026-12-18, both layouts). Tapping a deferrable-load node
+whose `control_type` is `modulating` (in practice an EV charger) opens a popup in the same
+slot, with the same chrome and the same delegated listeners as the aircon overlay. Only one
+of the two is open at a time (`_devOpen` holds the load's join key). Sections, each one shown
+only if its entity exists:
+- **Header**: live kW and amps (from the controller's published `voltage` × `phases`),
+  plugged in/out, car SOC.
+- **Control row**: Stop / Charge now / Auto, written to the override select. The
+  interlock wording is `_loadCtlInfo()` (the factored-out body of `_airconControlInfo()`)
+  plus EV phrasing: `modulation_source`, unplugged, and the end of a timed override.
+- **Charge now for 30 min / 1 h / 2 h / 4 h**: calls `grid_lens.set_load_override`. Only
+  offered when the select publishes `override_until`.
+- **Charge rate in kW**: a stepper and slider on `number.*_max_current`, the user ceiling,
+  never the charger's own setpoint. Debounced 700 ms into one write and clamped to the
+  entity's min/max. Under Force On it is the charging rate (see §6a's fix); in Auto it is
+  a ceiling.
+- **Charge target** (§9a), on SOC-tracked loads: % by a datetime-local, sent as an
+  explicit UTC instant. The service reads a naive datetime as UTC, which would shift a
+  local 7:00. Also the **timing preference** chips (§9c).
+- **Links**: car-battery history and charger settings.
+
+Satellites are found by `deferrable_sensor_id` = the load's `energy_entity`, which was
+added to `_resolveDeferLoads()`'s allowlist (with `plug_entity`) for this. Nothing is found
+by naming. Live state (including when the user is mid-edit) is handled by `_devSig()` in the
+watch signature, while it is open. `_devBusy()` holds the slot rewrite off while an input
+has focus or the slider is being dragged. Covered by
+`gridlens-api/tests/test_powerflow_device_panel.mjs` (24 assertions). **Not yet clicked
+through in a browser.** Other node types (hot water, pool pump, battery) are meant to follow
+the same shape through `_devPanelKind()`.
 
 The read-only panel this replaced is still worth understanding, because its central design
 constraint still applies: it was deliberately **not** a native SVG `<title>` (tried first,

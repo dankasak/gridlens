@@ -13,17 +13,33 @@ it straight back on; Auto later hands control back.
 
 Persistence: RestoreEntity. A restored Force state re-arms the override WITHOUT touching
 the hardware (actuate=False — the leave-as-is deadman discipline on restart).
+
+Timed overrides (2026-12-18): the ``grid_lens.set_load_override`` entity service takes an
+optional ``duration_minutes`` — "charge now for 2 h, then hand back to the plan". The
+expiry lives on this entity (published as ``override_until`` and restored from it) because
+a Force On that silently outlived its timer across a restart would charge an EV at full
+grid rate indefinitely; an expiry that passed while HA was down restores as Auto. A plain
+``select.select_option`` is always indefinite and cancels any pending expiry.
+``override_until`` being present in the attributes (even as null) is how a card detects an
+integration new enough to accept the service.
 """
 from __future__ import annotations
 
 import logging
+from datetime import timedelta
+
+import voluptuous as vol
 
 from homeassistant.components.select import SelectEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import entity_platform
+from homeassistant.helpers.event import async_track_point_in_utc_time
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
+from homeassistant.util import dt as dt_util
 
 from . import charge_timing_preference as ctp
 from .const import (
@@ -41,6 +57,21 @@ OPTION_AUTO = "Auto"
 OPTION_FORCE_ON = "Force On"
 OPTION_FORCE_OFF = "Force Off"
 _OPTION_TO_MODE = {OPTION_AUTO: None, OPTION_FORCE_ON: "on", OPTION_FORCE_OFF: "off"}
+
+SERVICE_SET_LOAD_OVERRIDE = "set_load_override"
+# A day is the longest a "for N hours" override makes sense for; anything longer is what
+# the indefinite Force On/Off (no duration) is for.
+MAX_OVERRIDE_MINUTES = 24 * 60
+
+
+async def _handle_set_load_override(entity, call: ServiceCall) -> None:
+    if not isinstance(entity, GridLensLoadOverrideSelect):
+        raise ServiceValidationError(
+            f"{entity.entity_id} is not a Grid Lens deferrable-load override select"
+        )
+    await entity.async_set_override(
+        call.data["option"], call.data.get("duration_minutes") or None
+    )
 
 
 async def async_setup_entry(
@@ -94,6 +125,20 @@ async def async_setup_entry(
     if entities:
         async_add_entities(entities)
 
+    # Entity service, so `target: entity_id` works from scripts/automations as well as the
+    # Power Flow card's device popup. Re-registering per config entry is harmless: the
+    # service resolves entities across every entry of this platform.
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        SERVICE_SET_LOAD_OVERRIDE,
+        {
+            vol.Required("option"): vol.In(list(_OPTION_TO_MODE)),
+            vol.Optional("duration_minutes"): vol.All(
+                vol.Coerce(float), vol.Range(min=0, max=MAX_OVERRIDE_MINUTES)
+            ),
+        },
+        _handle_set_load_override,
+    )
+
 
 class GridLensLoadOverrideSelect(RestoreEntity, SelectEntity):
     _attr_has_entity_name = True
@@ -119,13 +164,29 @@ class GridLensLoadOverrideSelect(RestoreEntity, SelectEntity):
             "manufacturer": "Grid Lens",
         }
         self._attr_current_option = OPTION_AUTO
+        self._until = None             # UTC datetime a timed override reverts to Auto at
+        self._cancel_expiry = None
 
     async def async_added_to_hass(self) -> None:
         await super().async_added_to_hass()
         last = await self.async_get_last_state()
         if last is not None and last.state in _OPTION_TO_MODE:
-            self._attr_current_option = last.state
             mode = _OPTION_TO_MODE[last.state]
+            until = dt_util.parse_datetime(str(last.attributes.get("override_until") or ""))
+            if mode is not None and until is not None and until <= dt_util.utcnow():
+                # The timer ran out while HA was down: the user asked for "for N hours",
+                # not "until the next restart", so this comes back as Auto.
+                _LOGGER.warning(
+                    "Timed override for %s expired while Home Assistant was down — Auto",
+                    self._controller.name,
+                )
+                mode = None
+                last_state = OPTION_AUTO
+            else:
+                last_state = last.state
+            self._attr_current_option = last_state
+            if mode is not None and until is not None:
+                self._arm_expiry(until)
             if mode is not None:
                 # Re-arm a persisted override across restart without commanding the
                 # hardware — the override's job is to keep GridLens hands-off, and
@@ -142,14 +203,54 @@ class GridLensLoadOverrideSelect(RestoreEntity, SelectEntity):
             "name": self._controller.name,
             "switch": self._controller.join_key,
             "override": self._manager.get_override(self._index) or "auto",
+            "override_until": self._until.isoformat() if self._until else None,
         }
 
     async def async_select_option(self, option: str) -> None:
         if option not in _OPTION_TO_MODE:
             return
+        await self.async_set_override(option)
+
+    async def async_set_override(
+        self, option: str, duration_minutes: float | None = None
+    ) -> None:
+        """Set the override, optionally reverting to Auto after ``duration_minutes``.
+
+        A duration is ignored for Auto (there is nothing to revert from). Any previous
+        expiry is cancelled first, so the latest request always wins."""
+        if option not in _OPTION_TO_MODE:
+            raise ServiceValidationError(f"Unknown override option {option!r}")
         await self._manager.set_override(self._index, _OPTION_TO_MODE[option])
         self._attr_current_option = option
+        until = None
+        if duration_minutes and option != OPTION_AUTO:
+            until = dt_util.utcnow() + timedelta(minutes=float(duration_minutes))
+        self._arm_expiry(until)
         self.async_write_ha_state()
+
+    def _arm_expiry(self, until) -> None:
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+        self._until = until
+        if until is not None:
+            self._cancel_expiry = async_track_point_in_utc_time(
+                self.hass, self._expire, until
+            )
+
+    async def _expire(self, _now) -> None:
+        self._cancel_expiry = None
+        _LOGGER.warning(
+            "Timed %s for %s ended — back to Auto", self._attr_current_option,
+            self._controller.name,
+        )
+        await self.async_set_override(OPTION_AUTO)
+
+    async def async_will_remove_from_hass(self) -> None:
+        if self._cancel_expiry is not None:
+            self._cancel_expiry()
+            self._cancel_expiry = None
+        await super().async_will_remove_from_hass()
 
 
 class GridLensChargeTimingPreferenceSelect(SelectEntity):

@@ -35,6 +35,40 @@ clear_deferrable_schedule:
       selector:
         text:
 
+set_load_override:
+  name: Set Deferrable Load Override
+  description: >
+    Force a Grid Lens deferrable load on or off (or hand it back to the plan with Auto),
+    optionally for a limited time — "charge the EV now for 2 hours, then go back to Auto".
+    With no duration the override holds until changed, exactly like picking the option on
+    the load's Override select. A timed override survives a restart; if it expired while
+    Home Assistant was down, the load comes back in Auto.
+  target:
+    entity:
+      integration: grid_lens
+      domain: select
+  fields:
+    option:
+      name: Option
+      required: true
+      example: "Force On"
+      selector:
+        select:
+          options:
+            - "Auto"
+            - "Force On"
+            - "Force Off"
+    duration_minutes:
+      name: Duration
+      description: Minutes until the load returns to Auto. Leave empty (or 0) to hold until changed.
+      required: false
+      example: 120
+      selector:
+        number:
+          min: 0
+          max: 1440
+          unit_of_measurement: min
+
 set_charge_target:
   name: Set Ad-Hoc Charge Target
   description: >

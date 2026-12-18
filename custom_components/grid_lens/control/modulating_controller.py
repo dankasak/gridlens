@@ -854,6 +854,42 @@ class ModulatingLoadController(DeferrableLoadController):
         self._modulation_source = "override"
         return f"number.set_value({setpoint:g})"
 
+    async def reapply_force_on(self) -> bool:
+        """Re-issue Force On against a ceiling that just changed. Returns True if it wrote.
+
+        ``modulate()`` is hands-off under an override, so without this a max-current change
+        made while Force On is active never reached the charger: the ceiling only bounds
+        "the next fast tick", and under an override that tick returns before writing
+        anything. Found live 2026-12-18 — the household set 20.5 A while Force On held the
+        Wattpilot at 32 A, and nothing happened. "Force On" is defined as "the maximum
+        currently allowed", so a lowered (or raised) allowance is part of the same user
+        intent, not the controller second-guessing it.
+
+        One write per user change, never on a tick, so the hands-off rule still holds for
+        everything the user does at the charger itself. The start/stop button is pressed
+        only when the new ceiling flips deliverability (a cap dropped below the floor, or
+        raised back above it) — a plain amps change must not re-press "start"."""
+        if self._override is not True:
+            return False
+        target_w = self._force_on_target_w()
+        setpoint = self._quantised_setpoint(target_w)
+        was_on = (self._last_setpoint or 0.0) > 0.0 or self._commanded_w > 0.0
+        want_on = setpoint > 0.0
+        try:
+            await self._write_setpoint(setpoint, want_on, crossing=(want_on != was_on))
+        except Exception as err:  # noqa: BLE001 — a failed write must never escape to the entity
+            _LOGGER.error("Force On re-apply for %s failed: %s", self.name, err)
+            self._note = f"command_error:{err}"
+            return False
+        self._commanded_w = target_w if want_on else 0.0
+        self._last_setpoint = setpoint
+        self._last_write_at = dt_util.now()
+        self._modulation_source = "override"
+        _LOGGER.info(
+            "Force On for %s: ceiling changed, setpoint now %g", self.name, setpoint,
+        )
+        return True
+
     # ------------------------------------------------------------------ status
     def status(self) -> dict:
         st = super().status()
