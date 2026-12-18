@@ -51,8 +51,9 @@ import {
   averageFromDays, estimatorFor, boostCeiling, socCapFor, friendlyNote, greedyLine,
   modulationLine, socCapHtml, acCeilingHtml, sparklineHtml, estimatorToggleHtml, estimatorPanelHtml,
   controlHtml, greedyButtonsHtml, boostInputHtml, visibilityToggleHtml, currentReadoutHtml,
+  minSocInputHtml, minSocPercent,
   maxCurrentHtml, attachTooltip, detectDark,
-} from './grid-lens-chart-common.js?v=20261218a';
+} from './grid-lens-chart-common.js?v=20261218e';
 
 const DAILY_TARGET_HISTORY_REFRESH_MS = 15 * 60000;
 // Minimum time the optimizing dot stays visible once triggered, regardless of how
@@ -251,6 +252,7 @@ class GridLensAdvisoryCard extends HTMLElement {
         const t = r.targetEid && hass.states[r.targetEid];
         const b = r.boostEid && hass.states[r.boostEid];
         const c = r.ctEid && hass.states[r.ctEid];
+        const ms = r.minSocEid && hass.states[r.minSocEid];
         // Load control fields — same set grid-lens-load-control-card.js's own `hass`
         // setter signature includes, ported verbatim so its merged row here repaints on
         // exactly the same state changes as the standalone card does.
@@ -272,6 +274,7 @@ class GridLensAdvisoryCard extends HTMLElement {
           t ? `${t.state}|${(t.attributes || {}).is_override}` : '',
           b ? b.state : '',
           c ? c.state : '',
+          ms ? ms.state : '',
           sc ? `${sc.day0_charge_kwh}|${sc.target_kwh}|${sc.max_percent}|${sc.initial_percent}` : '',
           ctl ? [ctl.state, (ctl.attributes || {}).note, (ctl.attributes || {}).greedy_reason,
                  (ctl.attributes || {}).greedy_blocked,
@@ -1442,6 +1445,7 @@ class GridLensAdvisoryCard extends HTMLElement {
       let note = '';
       if (ctActive) note = 'Charge target active — overrides this until reached/expired';
       else if (boostActive) note = `Today Boost active (${fmtKwh(parseFloat(boostSt.state))}) — overrides this today`;
+      else if (minSocPercent(hass, r) > 0) note = `Minimum SOC ${minSocPercent(hass, r).toFixed(0)}% — charges only to stay above it, allowing for driving (plus surplus); this slider is not used`;
 
       // Unpinned rows show a passive "Following master" marker in the same spot, so the
       // reset control's absence reads as a state rather than a missing feature.
@@ -1478,6 +1482,7 @@ class GridLensAdvisoryCard extends HTMLElement {
           ${resetBtn}
           ${sparklineHtml(this._dtSparkCache[d.energy_entity], d.energy_entity, lcOpts)}
           ${boostInputHtml(hass, r, d, lcOpts)}
+          ${minSocInputHtml(hass, r, d, lcOpts)}
           ${currentReadoutHtml(hass, d, lcOpts)}
           ${maxCurrentHtml(hass, r, d, lcOpts)}
           ${greedyButtonsHtml(hass, r, d, lcOpts)}

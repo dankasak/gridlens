@@ -85,8 +85,9 @@ import {
   estimatorFor, friendlyNote, fetchDailyHistory, averageFromDays, greedyLine, modulationLine,
   currentReadoutHtml, maxCurrentHtml, socCapHtml, acCeilingHtml, sparklineHtml, estimatorToggleHtml,
   estimatorPanelHtml, controlHtml, greedyButtonsHtml, boostInputHtml, visibilityToggleHtml,
+  minSocInputHtml,
   attachTooltip, detectDark,
-} from './grid-lens-chart-common.js?v=20261218a';
+} from './grid-lens-chart-common.js?v=20261218e';
 
 const HISTORY_REFRESH_MS = 15 * 60000;
 
@@ -216,7 +217,7 @@ class GridLensLoadControlCard extends HTMLElement {
         g ? g.state : '',
         gs ? gs.state : '',
         gf ? gf.state : '',
-        b ? b.state : '',
+        b ? b.state : '', r.minSocEid && hass.states[r.minSocEid] ? hass.states[r.minSocEid].state : '',
         // Time-dependent (the window rolls forward), so it belongs in the repaint
         // signature — otherwise the ceiling hint goes stale as the day advances.
         ceiling == null ? '' : ceiling.toFixed(1),
@@ -448,7 +449,7 @@ class GridLensLoadControlCard extends HTMLElement {
       // 3 Greedy toggle icons, and the Today Boost override input.
       const controlEl = controlHtml(hass, r, d);
       const greedyHtml = greedyButtonsHtml(hass, r, d);
-      const boostHtml = boostInputHtml(hass, r, d);
+      const boostHtml = boostInputHtml(hass, r, d) + minSocInputHtml(hass, r, d);
       const visHtml = visibilityToggleHtml(hass, r, d);
 
       return `

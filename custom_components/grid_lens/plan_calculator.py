@@ -112,6 +112,39 @@ def _demand_days_predicate(days_spec: str | None, plan_id: str | None = None):
     return day_ok
 
 
+_ENERGY_DIVISORS = {"wh": 1000.0, "kwh": 1.0, "mwh": 0.001}
+
+
+def energy_unit_divisor(hass, entity_id: str) -> float | None:
+    """kWh divisor for an energy sensor's statistics (Wh → 1000), or None if unknown.
+
+    Same startup race as power_unit_divisor below, for energy: within seconds of a
+    restart a slow integration's sensor has no state yet, and the deferrable-load
+    history read used to fall through to "it's kWh". On 2026-12-18 a Wattpilot meter
+    (Wh) came out at 10,074 kWh/day on the first advisory solve after every restart —
+    the EV's daily target was then clamped to "as much as the window allows" until the
+    next refresh, and the new minimum-SOC driving forecast went to ~22,000 kWh. The
+    entity registry keeps the unit across restarts. Unknown → None: the caller skips
+    the device for this refresh rather than guessing a factor of 1000.
+    """
+    unit = ""
+    state_obj = hass.states.get(entity_id)
+    if state_obj:
+        unit = state_obj.attributes.get("unit_of_measurement", "") or ""
+    if not unit:
+        try:
+            from homeassistant.helpers import entity_registry as er
+            entry = er.async_get(hass).async_get(entity_id)
+            if entry is not None and entry.unit_of_measurement:
+                unit = entry.unit_of_measurement
+                _LOGGER.info("%s has no state yet; using registry unit %s", entity_id, unit)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Registry unit lookup failed for %s: %s", entity_id, exc)
+    if not unit:
+        return None
+    return _ENERGY_DIVISORS.get(unit.strip().lower(), 1.0)
+
+
 def power_unit_divisor(hass, entity_id: str) -> float:
     """Return 1000.0 if sensor reports in W, 1.0 if already kW.
 
@@ -3282,17 +3315,21 @@ class PlanCalculator:
                 per_sensor_hod_avgs.append({})
                 continue
 
-            divisor = 1.0
-            state_obj = self.hass.states.get(sensor_id)
+            divisor = energy_unit_divisor(self.hass, sensor_id)
+            if divisor is None:
+                _LOGGER.warning(
+                    "Cannot determine the unit of deferrable sensor %s (no state, no "
+                    "registry unit) — skipping it this refresh rather than guessing kWh",
+                    sensor_id,
+                )
+                per_sensor_hod_avgs.append({})
+                continue
             sw = self.deferrable_load_switches[i] if i < len(self.deferrable_load_switches) else ""
             name = resolve_device_name(
                 self.hass, sw or None, sensor_id, dashboard_names=dashboard_names
             ) or sensor_id
-            if state_obj:
-                unit = state_obj.attributes.get("unit_of_measurement", "")
-                if unit == "Wh":
-                    divisor = 1000.0
-                    _LOGGER.warning("Deferrable sensor %s reports in Wh — dividing by 1000", sensor_id)
+            if divisor != 1.0:
+                _LOGGER.info("Deferrable sensor %s: dividing statistics by %g for kWh", sensor_id, divisor)
 
             sensor_records: list[dict] = []
             sensor_total = 0.0

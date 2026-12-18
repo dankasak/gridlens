@@ -11,7 +11,7 @@ import {
   GW, GML, GMR, GridLensChartCardBase,
   clampPct, esc, fmtPct, fmtC, fmtHour, smoothPath, gradDef, xAxisTicks, actionLabel, reasonFor, execMode,
   clipToWindow,
-} from './grid-lens-chart-common.js?v=20261218a';
+} from './grid-lens-chart-common.js?v=20261218e';
 
 class GridLensSocChartCard extends GridLensChartCardBase {
   get title() { return 'SOC — planned vs measured'; }

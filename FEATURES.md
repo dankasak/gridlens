@@ -3175,6 +3175,111 @@ way a curl-tested API change is done.
 
 ---
 
+## 9e. Long-term minimum SOC
+
+**What it does.** "Try to stay above 50%" for a device with a battery big enough that it
+doesn't need charging every day — an EV that can go days between charges. Instead of the
+owner re-dialling Daily Target (§9b) to stop the optimiser planning an average day's charge
+every day, a per-device **Minimum SOC** replaces the daily-kWh target altogether:
+
+- **Driving draw learned from the car's own SOC history (preferred, 2026-12-18 third
+  pass).** `soc_min.drain_profile_from_history`: every fall between consecutive valid
+  readings of the SOC sensor over the last 14 days, credited to the local hour it was
+  observed, averaged per day → a %-per-hour-of-day profile; rises (charging) ignored, a
+  single step >40 % ignored as a glitch, no attribution across unavailable gaps, under 3
+  days of history → not used. `AdvisoryCoordinator._soc_drain_profile` reads it via
+  `recorder.history.state_changes_during_period`, cached hourly; `soc_min.drain_slots` maps
+  it onto the horizon as `soc_min_drain_slots` (battery-side kWh). Dev rig: 9.4 %/day
+  (8.3 kWh), peaking 13:00–17:00 — vs the charge-energy fallback's ~11 kWh spread evenly
+  over the painted away hours (15:00–21:00), which the owner rightly called unrealistic:
+  the schedule says when the car can't CHARGE, not when it's driven. The planned SOC line
+  is still a slope — it is the AVERAGE day. Requires an SOC sensor that reports while
+  driving (EVConduit does); one that only updates when plugged in would credit the drive
+  to the plug-in hour. `ev_soc_status.drain_source` says which method was used
+  (`soc_history` / `charge_energy`) and `drain_kwh_horizon` how much.
+- **Fallback when there's no usable SOC history** (2026-12-18, second pass): SOC still
+  tracked across the whole horizon, with the draw being the device's raw 14-day average charge energy per day (`history_daily_kwh`,
+  captured before run-hours / Daily Target / Today Boost reshape `daily_kwh`) × η,
+  spread over the slots its painted schedule marks unavailable (`1 − hour_mask`: the car
+  is away), scaled so a full day sums to the average — today's partial chunk only gets
+  its remaining away slots, so driving already reflected in the live SOC isn't counted
+  twice. No schedule (or no away time): spread evenly. `battery_optimizer._soc_min_drain`.
+- **Soft floor on every slot:** `ev_soc[t] + shortfall ≥ min` from slot 0 when at/above the
+  minimum, or after a 24 h recovery grace (`soc_min_slot`, clamped to T−1) when already
+  below. So it charges ahead of a forecast dip (in the cheapest slots before it), and
+  otherwise waits — e.g. leaves a car at 70% alone today when tomorrow's spill covers the
+  drive before it would cross the minimum.
+- **One shortfall variable per device (the worst dip), priced at Minimum SOC Max Price**
+  (default $0.50 per kWh bought at the plug — the battery-side slack costs value/η).
+  Above that import price it's cheaper to dip than buy (e.g. an Amber spike); the plan
+  reports `min_shortfall_kwh` (plug-side) instead of going infeasible. The owner chose a
+  capped price over "hard" (2026-12-18). The SOC variable's lower bound is −∞ for these
+  devices, so even an impossible draw is a priced shortfall, never an infeasible solve.
+- **Otherwise surplus only:** no daily-kWh rows at all; bonus energy (needs the device's
+  Greedy + Forecast Surplus switches on) can take spill up to the Max SOC ceiling, across
+  the whole horizon for these devices. Live Greedy Consumption still acts on real spill.
+- **Slot 0's draw counts** in these devices' SOC row (`ev_soc[0] = initial + η·def[0] −
+  drain[0]`), unlike the pre-existing quirk for other SOC-tracked devices: the floor is
+  driven by these rows, and slot 0 is the only slot live control acts on — leaving it
+  out would push the charge a slot later on every replan, forever (`test_soc_min.py` #11).
+- The planned per-slot SOC (`defer_<i>_soc`, the power chart's dashed line) subtracts the
+  drain, so it shows the dip the floor protects against.
+
+**Startup unit bug (found 2026-12-18 when this shipped).** The first advisory solve after
+every restart read the Wattpilot's Wh meter as kWh (10,074 kWh/day) because
+`_get_deferrable_data` only checked the live state's unit, and the charger integration
+hadn't loaded yet. Pre-existing: it clamped the EV's daily target to "the whole window"
+until the next refresh. In min-SOC mode it became a ~22,000 kWh driving forecast and a
+plan to charge flat-out (caught live, min set to 0 within ~2 min). Fixed with
+`plan_calculator.energy_unit_divisor` (state → entity registry → unknown = skip the device
+this refresh, never guess), also used by `_consumed_today_kwh`; and the drain is capped at
+one full battery per day. `tests/test_energy_unit_divisor.py`.
+
+**Not modelled:** driving beyond the horizon, public charging (it depresses the 14-day
+average), day-to-day variation. A 5-day view would need the LP horizon itself extended
+(the 5-day solar outlook is display-only today).
+
+**Precedence.** An in-view ad-hoc charge target (§9a) wins inside the LP; an active Today
+Boost (§9) wins in the coordinator (the device stays on daily_kwh that tick). Daily Target's
+slider for the device is ignored while a minimum is set — the advisory header's expander
+says so on the device's row.
+
+**Entities** (per SOC-tracked device, i.e. one with `..._soc_sensors` + `..._soc_capacity_kwh`
+— same set as the charge target): `number.*_minimum_soc` (0–100 %, 0 = off, slider) and
+`number.*_minimum_soc_max_price` ($/kWh, config category). Join attributes
+`soc_min_sensor_id` + `soc_min_role` (`percent`/`value`) — deliberately not
+`deferrable_sensor_id`, which the Today Boost resolvers would mistake for a boost. Both are
+store-backed with an `update_signal` dispatcher and trigger an immediate re-optimise.
+UI: a "min __ %" input in each device's row of the advisory header expander and on the
+load-control card (`minSocInputHtml`, reusing the boost input's commit handlers).
+The Power Flow EV popup (tap the charger node; card source in `gridlens-api`) has a
+**Minimum charge** section: an Off–100 % slider (step 5, committed on pointerup as well as
+`change` — the §9b slider-drag lesson), a live status line ("Car 81% — above the minimum:
+solar surplus only" / "topping up to X% within 24 h"), and a "Pay at most $/kWh" box while
+a minimum is set. Entities found by `soc_min_sensor_id`/`soc_min_role` in `_devEntities`.
+
+**Observability.** `ev_soc_status` entries gain `min_percent` (0 when not in min mode) and
+`min_shortfall_kwh` (what the plan chose not to buy at the max price).
+
+**Files:** `soc_min.py` (pure: storage shape, `window_slots`;
+`tests/test_soc_min_store.py`), `soc_min_store.py` (Store + `update_signal`), `number.py`
+(`GridLensMinSocNumber`), `advisory/coordinator.py` (`_deferrable_for_horizon` passes
+`soc_min_percent`/`soc_min_value`/`soc_min_slot`; `_apply_overrides` marks
+`today_boost_active`), `battery_optimizer.py` (`soc_min_slack_idx` in `_lp_scipy` —
+floor slot, gap floor, slack cost, past-window zero, zero flat-day rows;
+`tests/test_soc_min.py`, needs scipy — run on the LXC, recipe in its docstring),
+`www/cards/grid-lens-chart-common.js` (`resolveMinSocEidFor`, `minSocPercent`,
+`minSocInputHtml`), `grid-lens-advisory-card.js`, `grid-lens-load-control-card.js`.
+
+**Unverified** — added 2026-12-18. LP behaviour proven against real scipy
+(`tests/test_soc_min.py`, 27 checks: above-min → nothing, below → the gap by the grace,
+capped price both ways, charge target wins, surplus bonus, ceiling clamp, pre-charge for a
+forecast drive in the cheap window, wait for tomorrow's sun, slot 0 counts, drain
+placement, impossible drain → shortfall not infeasible). Not yet live on the dev rig at commit time, and the card input is unclicked (no
+display in this container).
+
+---
+
 ## 10. Cards & the default dashboard
 
 All cards **auto-discover** their entities by attribute fingerprint — never a naming
@@ -3653,6 +3758,14 @@ only if its entity exists:
   never the charger's own setpoint. Debounced 700 ms into one write and clamped to the
   entity's min/max. Under Force On it is the charging rate (see §6a's fix); in Auto it is
   a ceiling.
+  Labelled **Max charge rate** (2026-12-18). Since 2026-12-18 the **plan** also respects
+  it: `AdvisoryCoordinator._planning_max_kw` hands the LP `min(configured max_kw,
+  controller.cap_w)` (cap_w = rated kW, this user ceiling, the setpoint entity's native
+  max), and a change triggers an immediate replan. Before, the LP planned at the rated
+  kW while the controller obeyed a lower cap, so the plan quietly under-delivered. The
+  config screen's Max kW is the charger's rating and is deliberately NOT written by this
+  slider (owner asked why it didn't update). Plan comparison still uses the rating.
+  `tests/test_planning_max_kw.py`.
 - **Charge target** (§9a), on SOC-tracked loads: % by a datetime-local, sent as an
   explicit UTC instant. The service reads a naive datetime as UTC, which would shift a
   local 7:00. Also the **timing preference** chips (§9c).
@@ -4380,6 +4493,8 @@ custom_components/grid_lens/
 ├── deferrable_overrides.py  boost Store
 ├── charge_target.py         ad-hoc charge-target pure maths (slot rounding, reach/expiry) — §9a
 ├── charge_target_store.py   ad-hoc charge-target Store — §9a
+├── soc_min.py               long-term minimum SOC pure storage shape — §9e
+├── soc_min_store.py         its Store (number entities write, coordinator reads) — §9e
 ├── daily_target_rules.py    Daily Target pure carry-over logic — §9b
 ├── daily_targets.py         Daily Target Store (master + per-device) — §9b
 ├── load_estimation.py       LoadEstimator + EstimateStore — synthetic energy sensor for an

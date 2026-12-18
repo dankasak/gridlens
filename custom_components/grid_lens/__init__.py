@@ -751,7 +751,7 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     # already-imported ES module for the tab's lifetime — bumping the query string
     # forces a genuinely new URL so a plain restart (without this) can silently
     # leave users on stale card JS even after a hard-refresh.
-    _CARD_VERSION = "20261218a"
+    _CARD_VERSION = "20261218e"
     card_urls = [
         f"/grid_lens/cards/grid-lens-card.js?v={_CARD_VERSION}",
         f"/grid_lens/cards/grid-lens-flow-card.js?v={_CARD_VERSION}",
@@ -2825,6 +2825,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     await _run_mode_store.async_load()
     hass.data[DOMAIN][f"{entry.entry_id}_run_modes"] = _run_mode_store
 
+    # Long-term minimum SOC per SOC-tracked device (soc_min.py) — number.py writes,
+    # AdvisoryCoordinator reads. Preloaded so the entities' sync reads work.
+    from .soc_min_store import SocMinStore
+    _soc_min_store = SocMinStore(hass, entry.entry_id)
+    await _soc_min_store.async_load()
+    hass.data[DOMAIN][f"{entry.entry_id}_soc_min"] = _soc_min_store
+
     # Weekly per-weekday availability schedules for deferrable loads (edited on the
     # dashboard schedule card; replaces the static hours config when set for a device).
     # Preloaded here so sensor.py's sync attribute builder can read the cache.
@@ -3090,6 +3097,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN].pop(f"{entry.entry_id}_charge_timing_preferences", None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_deferrable_schedules", None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_run_modes", None)
+        hass.data[DOMAIN].pop(f"{entry.entry_id}_soc_min", None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_load_estimators", None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_power_estimators", None)
         hass.data[DOMAIN].pop(f"{entry.entry_id}_greedy_trackers", None)

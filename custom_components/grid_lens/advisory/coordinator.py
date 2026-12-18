@@ -114,6 +114,9 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
         # first live optimisation completes.
         self._store = Store(hass, STORE_VERSION, f"{DOMAIN}_advisory_{entry.entry_id}")
         self._deferrable_params = []  # [{name, daily_kwh, max_kw}] from history
+        # Learned driving profile per SOC sensor (soc_min.drain_profile_from_history):
+        # {soc_sensor_id: (computed_at_utc, (hod_pct, days) | None)}, refreshed hourly.
+        self._soc_drain_cache: dict = {}
         # Combined deferrable energy by hour-of-day (avg kWh/hour, 24-length). The
         # whole-home load sensor already meters these devices, so this is subtracted from
         # the base-load vector before optimising to avoid double-counting them (see
@@ -332,6 +335,10 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
                 hod = calc._aggregate_kwh_by_hod(combined)
                 self._deferrable_load_hod = [float(hod.get(h, 0.0)) for h in range(24)]
             for dev in defs or []:
+                # The raw 14-day average, before run-hours / Daily Target / Today Boost
+                # reshape daily_kwh — min-SOC mode uses it as the expected driving draw
+                # (soc_min.py), which none of those user knobs should scale.
+                dev["history_daily_kwh"] = float(dev.get("daily_kwh") or 0.0)
                 dev["consumed_today_kwh"] = await self._consumed_today_kwh(
                     calc, dev.get("sensor_id", "")
                 )
@@ -371,10 +378,12 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
             return 0.0
         if not raw:
             return 0.0
-        divisor = 1.0
-        state_obj = self.hass.states.get(sensor_id)
-        if state_obj and state_obj.attributes.get("unit_of_measurement") == "Wh":
-            divisor = 1000.0
+        # State first, entity registry second — the state alone misses a Wh meter
+        # whose integration hasn't loaded yet just after a restart (2026-12-18).
+        from ..plan_calculator import energy_unit_divisor
+        divisor = energy_unit_divisor(self.hass, sensor_id)
+        if divisor is None:
+            return 0.0
         return sum(d["value"] for d in raw) / divisor
 
     async def _apply_run_hours(self, defs: list) -> list:
@@ -502,7 +511,7 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
                     dev.get("name"), override, dev.get("daily_kwh", 0.0),
                 )
                 self._warn_if_unreachable(dev, override)
-                dev = {**dev, "daily_kwh": override}
+                dev = {**dev, "daily_kwh": override, "today_boost_active": True}
                 if "_energy_consumed_today_kwh" in dev:
                     # A kWh boost beats a run-hours target, so today's progress goes
                     # back to being measured in kWh too (see _apply_run_hours).
@@ -677,7 +686,8 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
         )
         out = []
         for dev in (self._deferrable_params or []):
-            daily, maxkw = dev.get("daily_kwh", 0.0), dev.get("max_kw", 0.0)
+            daily = dev.get("daily_kwh", 0.0)
+            maxkw = self._planning_max_kw(dev.get("sensor_id", ""), dev.get("max_kw", 0.0))
             # A device with nothing to schedule today (daily<=0) or genuinely no rated
             # power (maxkw<=0) is still APPENDED, just inert — never skipped. Skipping
             # used to shorten this list relative to LoadControlManager.controllers'
@@ -738,6 +748,41 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
                     # in view — leave the device on the plain day-0/Today-Boost floor for
                     # this tick; a later rolling replan picks it up once it's in range
                     # (or the store's own reach/expiry check clears it, see _charge_target).
+                # Long-term minimum SOC (soc_min.py): replaces the daily-kWh floor with
+                # "recover the gap below X% within 24 h, soft". A live Today Boost is the
+                # more specific request and keeps the device on daily_kwh; an in-view
+                # charge target wins inside the LP itself (battery_optimizer).
+                soc_min_store = self.hass.data.get(DOMAIN, {}).get(
+                    f"{self.entry.entry_id}_soc_min"
+                )
+                if soc_min_store is not None and not dev.get("today_boost_active"):
+                    min_pct = soc_min_store.cached_percent(dev.get("sensor_id", ""))
+                    if min_pct > 0:
+                        from .. import soc_min as sm
+                        soc_kwargs["soc_min_percent"] = min_pct
+                        soc_kwargs["soc_min_value"] = soc_min_store.cached_value(
+                            dev.get("sensor_id", "")
+                        )
+                        soc_kwargs["soc_min_slot"] = sm.window_slots(
+                            bundle.slot_minutes, bundle.slots
+                        )
+                        soc_kwargs["soc_min_drain_kwh"] = float(
+                            dev.get("history_daily_kwh") or 0.0
+                        )
+                        # Preferred: the driving draw learned from the car's own SOC
+                        # history (when + how much it's actually driven). The
+                        # charge-energy figure above stays as the LP's fallback.
+                        prof = await self._soc_drain_profile(soc_sensor_id)
+                        if prof is not None:
+                            starts = [
+                                dt_util.as_local(
+                                    bundle.start + timedelta(minutes=j * bundle.slot_minutes)
+                                )
+                                for j in range(bundle.slots)
+                            ]
+                            soc_kwargs["soc_min_drain_slots"] = sm.drain_slots(
+                                prof[0], capacity, starts, bundle.slot_minutes
+                            )
             week = None
             if store is not None:
                 try:
@@ -795,6 +840,74 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
                         "fixed": fixed,
                         **soc_kwargs})
         return out
+
+    async def _soc_drain_profile(self, soc_sensor_id: str):
+        """(hod_pct, days) learned from soc_sensor_id's last 14 days of state history,
+        or None (too little history / recorder error). Cached for an hour — the profile
+        is a 14-day average, so an hourly refresh loses nothing and keeps a full history
+        read off the 2-minute advisory tick. Never raises."""
+        from .. import soc_min as sm
+
+        now = dt_util.utcnow()
+        hit = self._soc_drain_cache.get(soc_sensor_id)
+        if hit is not None and now - hit[0] < timedelta(hours=1):
+            return hit[1]
+        prof = None
+        try:
+            from homeassistant.components.recorder import history
+
+            start = now - timedelta(days=sm.HISTORY_DAYS)
+            states = await get_instance(self.hass).async_add_executor_job(
+                lambda: history.state_changes_during_period(
+                    self.hass, start, now, soc_sensor_id,
+                    no_attributes=True, include_start_time_state=True,
+                )
+            )
+            readings = []
+            for st in (states or {}).get(soc_sensor_id, []):
+                try:
+                    val = float(st.state)
+                except (TypeError, ValueError):
+                    val = None
+                readings.append((dt_util.as_local(st.last_changed), val))
+            prof = sm.drain_profile_from_history(readings, now_local=dt_util.as_local(now))
+            if prof is not None:
+                _LOGGER.info(
+                    "Learned driving profile for %s: %.1f %%/day over %.1f days",
+                    soc_sensor_id, sum(prof[0]), prof[1],
+                )
+        except Exception as err:  # noqa: BLE001 — never block planning
+            _LOGGER.warning("Driving profile for %s unavailable: %s", soc_sensor_id, err)
+            prof = None
+        self._soc_drain_cache[soc_sensor_id] = (now, prof)
+        return prof
+
+    def _planning_max_kw(self, sensor_id: str, max_kw: float) -> float:
+        """The rate the plan may assume for a device: its configured (rated) max_kw,
+        tightened by a modulating device's live ceiling — the user's Max Current entity
+        (e.g. the Power Flow EV popup's charge-rate slider) and the setpoint entity's own
+        native max, i.e. ModulatingLoadController.cap_w. Without this the LP planned at
+        the rated 7.68 kW while the controller obeyed a lower user cap, so the plan
+        quietly under-delivered (owner report 2026-12-18). Never raises the rating, and
+        an unconfigured (0) max_kw stays 0 — that device is inert on purpose."""
+        max_kw = float(max_kw or 0.0)
+        if max_kw <= 0 or not sensor_id:
+            return max_kw
+        load_mgr = self.hass.data.get(DOMAIN, {}).get(f"{self.entry.entry_id}_load_control")
+        if load_mgr is None:
+            return max_kw
+        sensors = self._cfg("deferrable_load_sensors", []) or []
+        try:
+            ctrl = load_mgr.controllers.get(sensors.index(sensor_id))
+        except (ValueError, AttributeError):
+            return max_kw
+        if ctrl is None or not hasattr(ctrl, "set_current_cap_a"):
+            return max_kw  # on/off device — no runtime ceiling
+        try:
+            cap_kw = float(ctrl.cap_w) / 1000.0
+        except Exception:  # noqa: BLE001 — a controller hiccup must not kill planning
+            return max_kw
+        return min(max_kw, cap_kw) if cap_kw > 0 else max_kw
 
     def _device_bonus_eligible(self, sensor_id: str) -> bool:
         """True when the device's own Greedy and Forecast Surplus switches are both on

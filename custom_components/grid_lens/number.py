@@ -9,6 +9,7 @@ import logging
 
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
@@ -196,6 +197,18 @@ async def async_setup_entry(
             entities.append(
                 GridLensChargeTargetPercentNumber(entry, target_store, sensors[i], name)
             )
+
+        # Long-term minimum SOC (soc_min.py) — same SOC-tracked device set as the charge
+        # target above: "try to stay above 50%" instead of charging the daily average.
+        soc_min_store = hass.data.get(DOMAIN, {}).get(f"{entry.entry_id}_soc_min")
+        if soc_min_store is not None:
+            for i, soc_sensor_id in enumerate(soc_sensors):
+                capacity = soc_capacities[i] if i < len(soc_capacities) else 0.0
+                if not soc_sensor_id or not capacity or i >= len(sensors) or not sensors[i]:
+                    continue
+                name = _load_name(i, sensors[i])
+                entities.append(GridLensMinSocNumber(entry, soc_min_store, sensors[i], name, "percent"))
+                entities.append(GridLensMinSocNumber(entry, soc_min_store, sensors[i], name, "value"))
 
     # One "max current" ceiling per modulating ("type 2") deferrable device — a user cap
     # on the current GridLens may command, on top of whatever the plan/greedy logic
@@ -508,6 +521,84 @@ class GridLensDailyRunHoursNumber(NumberEntity):
     async def async_set_native_value(self, value: float) -> None:
         await self._store.async_set(self._sensor_id, hours=value)
         self._attr_native_value = self._store.cached_hours(self._sensor_id)
+        self.async_write_ha_state()
+
+
+class GridLensMinSocNumber(NumberEntity):
+    """Long-term minimum SOC for an SOC-tracked device (soc_min.py): ``role="percent"``
+    is the minimum itself (0 = off — the device keeps its usual daily-kWh target);
+    ``role="value"`` is the $/kWh the optimiser will pay at most to hold it (above that
+    import price it lets the SOC dip instead). Store-backed, synced via update_signal."""
+
+    _attr_has_entity_name = True
+
+    def __init__(self, entry: ConfigEntry, store, sensor_id: str, name: str, role: str) -> None:
+        from . import soc_min as sm
+
+        self._store = store
+        self._entry_id = entry.entry_id
+        self._sensor_id = sensor_id
+        self._role = role
+        if role == "percent":
+            self._attr_name = f"{name} Minimum SOC"
+            self._attr_unique_id = f"{entry.entry_id}_soc_min_percent_{sensor_id}"
+            self._attr_icon = "mdi:battery-arrow-down-outline"
+            self._attr_native_min_value = 0.0
+            self._attr_native_max_value = 100.0
+            self._attr_native_step = 5.0
+            self._attr_native_unit_of_measurement = "%"
+            self._attr_mode = NumberMode.SLIDER
+        else:
+            self._attr_name = f"{name} Minimum SOC Max Price"
+            self._attr_unique_id = f"{entry.entry_id}_soc_min_value_{sensor_id}"
+            self._attr_icon = "mdi:cash-lock"
+            self._attr_native_min_value = 0.0
+            self._attr_native_max_value = sm.MAX_VALUE
+            self._attr_native_step = 0.01
+            self._attr_native_unit_of_measurement = "$/kWh"
+            self._attr_mode = NumberMode.BOX
+            self._attr_entity_category = EntityCategory.CONFIG
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, entry.entry_id)},
+            "name": "Grid Lens",
+            "manufacturer": "Grid Lens",
+        }
+        self._attr_native_value = self._read()
+
+    def _read(self) -> float:
+        if self._role == "percent":
+            return self._store.cached_percent(self._sensor_id)
+        return self._store.cached_value(self._sensor_id)
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        from homeassistant.helpers.dispatcher import async_dispatcher_connect
+        from .soc_min_store import update_signal
+
+        await self._store.async_load()
+        self._attr_native_value = self._read()
+
+        async def _on_update(sensor_id: str) -> None:
+            if sensor_id == self._sensor_id:
+                self._attr_native_value = self._read()
+                self.async_write_ha_state()
+
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, update_signal(self._entry_id), _on_update)
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        # Deliberately NOT deferrable_sensor_id — see GridLensDailyRunHoursNumber: the
+        # Today Boost finders treat any number.* carrying it without a role as a boost.
+        return {"soc_min_sensor_id": self._sensor_id, "soc_min_role": self._role}
+
+    async def async_set_native_value(self, value: float) -> None:
+        if self._role == "percent":
+            await self._store.async_set(self._sensor_id, percent=value)
+        else:
+            await self._store.async_set(self._sensor_id, value=value)
+        self._attr_native_value = self._read()
         self.async_write_ha_state()
 
 
@@ -919,6 +1010,7 @@ class GridLensModulatingMaxCurrentNumber(RestoreEntity, NumberEntity):
         # shouldn't happen for a real config but keeps this from ever emitting a blank
         # unique_id.
         self._attr_unique_id = f"{entry.entry_id}_deferrable_max_current_{sensor_id or index}"
+        self._entry_id = entry.entry_id
         self._attr_native_min_value = min_a
         self._attr_native_max_value = max_a
         self._attr_device_info = {
@@ -968,6 +1060,10 @@ class GridLensModulatingMaxCurrentNumber(RestoreEntity, NumberEntity):
         self._attr_native_value = value
         await self._push_to_controller(value)
         self.async_write_ha_state()
+        # The plan sizes this device's per-slot draw from the same ceiling
+        # (AdvisoryCoordinator._planning_max_kw), so replan now rather than at the
+        # next scheduled tick.
+        request_reoptimize(self.hass, self._entry_id)
 
     async def _push_to_controller(self, value: float) -> None:
         # The controller may not exist yet (setup ordering, entitlement pending) or may

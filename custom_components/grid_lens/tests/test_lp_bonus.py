@@ -11,8 +11,14 @@ directly, the same call the live solve makes, so they were never shadow-specific
 These need a REAL scipy solve. scipy isn't installable in the Claude add-on container,
 so every solve test skips there; run on the LXC (GRIDLENS_CHECKLIST.md):
 
-    docker run --rm -v "$PWD":/w -w /w python:3.12-slim \
-        sh -c "pip -q install numpy scipy && python3 tests/test_lp_bonus.py"
+    docker run --rm -v "$PWD":/w -w /tmp python:3.12-slim sh -c \
+        "pip -q install numpy scipy && python3 -c 'import scipy.optimize, scipy.sparse, runpy; \
+         runpy.run_path(\"/w/tests/test_lp_bonus.py\", run_name=\"__main__\")'"
+
+    (-w /tmp and the scipy pre-import are both needed: this package's own datetime.py
+    shadows the stdlib one once the component dir is on sys.path, and numpy's C
+    extension then fails to import — "PyCapsule_Import could not import module
+    datetime", which the SKIP guard below reports as scipy missing.)
 
 What's covered:
   1. No bonus_value -> no bonus anywhere, and the solve is unchanged.

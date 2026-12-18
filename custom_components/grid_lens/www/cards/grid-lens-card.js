@@ -1,4 +1,4 @@
-import { smoothPath, gradDef } from './grid-lens-chart-common.js?v=20261218a';
+import { smoothPath, gradDef } from './grid-lens-chart-common.js?v=20261218e';
 
 class GridLensCard extends HTMLElement {
   constructor() {

@@ -30,6 +30,7 @@
           <li><a href="#schedules">Allowed run times</a></li>
           <li><a href="#boost">Today Boost</a></li>
           <li><a href="#charge-target">Charge target</a></li>
+          <li><a href="#min-soc">Minimum SOC</a></li>
           <li><a href="#api-key">API key</a></li>
         </ul>
         <div class="section-title">Automation</div>
@@ -157,6 +158,17 @@
         </div>
         <div class="note">
           <strong>Only within the planning horizon.</strong> Grid Lens plans roughly 24&ndash;48 hours ahead. A deadline further out than that isn't ignored, just not yet accounted for — it's picked up and treated normally once it comes within range on a later replan.
+        </div>
+
+        <h2 id="min-soc">Minimum SOC</h2>
+        <p>An EV with a big battery doesn't need charging every day, but by default Grid Lens plans each load's <em>average</em> daily energy. Rather than turning the Daily Target down by hand, give the load a <strong>Minimum SOC</strong> — "try to stay above 50%". Available on any load with an SOC sensor and capacity configured.</p>
+        <p>With a minimum set, Grid Lens stops planning a daily charge for that load. Instead it forecasts the car's charge level over the next day and a half, allowing for your usual driving — learned from the last 14 days of the car's own battery-level readings, both how much and at what times of day (if the car's battery level isn't recorded while driving, it falls back to 14 days of charging, placed in the hours your schedule says the car is away). It only charges when that forecast would dip below the minimum — ahead of time, in the cheapest or sunniest hours it can see — and otherwise leaves it to <strong>solar surplus</strong> (with the load's Greedy and Forecast Surplus switches on). If the car is already below the minimum, it's brought back up within 24 hours.</p>
+        <p>Set it from the EV charger popup on the Power Flow card (tap the charger — the <strong>Minimum charge</strong> slider), in the Optimiser header's per-device list (the <strong>min&nbsp;%</strong> box), or on the <code>number.…_minimum_soc</code> entity. 0 turns it off.</p>
+        <div class="note">
+          <strong>It won't buy at any price.</strong> <code>number.…_minimum_soc_max_price</code> (default $0.50/kWh) is the most Grid Lens will pay to hold the minimum. If the only power available in the 24-hour window costs more than that — a price spike, say — it lets the car dip below the minimum instead.
+        </div>
+        <div class="note">
+          <strong>Charge targets and Today Boost still win.</strong> An active charge target or Today Boost on the same load takes over while it's live; the minimum resumes afterwards.
         </div>
 
         <h2 id="battery-control">Battery control</h2>

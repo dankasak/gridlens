@@ -71,6 +71,10 @@ from typing import Dict, List
 
 _LOGGER = logging.getLogger(__name__)
 
+# Default $/kWh cost of ending a min-SOC device's rolling window short of its
+# minimum (soc_min.py) when the device dict doesn't carry soc_min_value.
+_SOC_MIN_DEFAULT_VALUE = 0.50
+
 # Charge-timing tie-break for SOC-tracked devices (ev_soc_idx below) — mirrors
 # charge_timing_preference.py's own constants/magnitude (that module is the
 # single source of truth for the Store/select.py side; this file stays
@@ -454,6 +458,28 @@ def _day_groups(
             t1 = min(t0 + slots_per_day, T)
             groups.append((d, list(range(t0, t1))))
     return groups
+
+
+def _soc_min_drain(daily_kwh_batt, hour_mask, T, slots_per_day, day_groups):
+    """Per-slot forecast driving draw (battery-side kWh) for a min-SOC device.
+
+    The device's 14-day average charge energy is, over time, what driving uses, so a
+    day's draw is that average. It's spread over the slots the device's painted schedule
+    marks unavailable (1 - mask: the car is away), scaled so a FULL day sums to the
+    average — today's partial chunk then only gets the away-slots it has left, so
+    driving already done (and already in the live SOC reading) isn't counted twice. No
+    schedule, or one with no away time: spread evenly over the day."""
+    if daily_kwh_batt <= 0 or T <= 0:
+        return [0.0] * T
+    w = [1.0 - float(hour_mask[t]) for t in range(T)] if hour_mask else [1.0] * T
+    full = [slots for _k, slots in day_groups if len(slots) == slots_per_day]
+    if full:
+        away_per_day = sum(sum(w[t] for t in sl) for sl in full) / len(full)
+    else:
+        away_per_day = sum(w) * slots_per_day / T
+    if away_per_day <= 1e-9:
+        w, away_per_day = [1.0] * T, float(slots_per_day)
+    return [daily_kwh_batt * w[t] / away_per_day for t in range(T)]
 
 
 def _day0_target_kwh(
@@ -1266,6 +1292,7 @@ class BatteryOptimizer:
         # it carries none of that risk.
         track_slots: dict[int, int] = {}
         floor_slot: dict[int, int] = {}
+        soc_min_slack_idx: dict[int, int] = {}  # device index -> shortfall slack var (min-SOC mode)
         for i, dev in enumerate(deferrable_loads):
             capacity = float(dev.get('soc_capacity_kwh') or 0.0)
             initial_percent = dev.get('soc_initial_percent')
@@ -1282,6 +1309,16 @@ class BatteryOptimizer:
             # silently block the request the user explicitly asked for.
             if has_target:
                 max_percent = max(max_percent, float(target_percent))
+            # Long-term minimum SOC ("try to stay above 50%" — soc_min.py). A device
+            # with a big battery that doesn't need a daily charge: its required energy
+            # is ONLY the gap below the minimum, recovered within a rolling deadline
+            # (soc_min_slot, ~24h), and soft — falling short costs soc_min_value $/kWh
+            # in the objective instead of making the solve infeasible. Above the
+            # minimum it has no required energy at all; only bonus energy (surplus)
+            # draws it up towards the ceiling. An active ad-hoc charge target is the
+            # more specific request and wins outright for as long as it's live.
+            min_percent = min(float(dev.get('soc_min_percent') or 0.0), max_percent)
+            soc_min_mode = min_percent > 0.0 and not has_target
             ev_soc_idx[i] = n
             n += T
             ev_soc_specs[i] = {
@@ -1291,8 +1328,44 @@ class BatteryOptimizer:
                 'initial_percent': float(initial_percent),
                 'max_percent': max_percent,
                 'eta': eta_ev,
+                'min_percent': min_percent if soc_min_mode else 0.0,
             }
-            floor_slot[i] = min(T, int(target_slot)) if has_target else day0_slots
+            if has_target:
+                floor_slot[i] = min(T, int(target_slot))
+            elif soc_min_mode:
+                # Tracked across the WHOLE horizon with a forecast driving draw, so the
+                # plan can see "tomorrow's drive takes it under 50%" ahead of time and
+                # "Saturday's sun refills it" — see _soc_min_drain and the SOC-floor rows
+                # in A_ub. Already below the minimum: the floor only starts after the
+                # recovery grace (soc_min_slot, ~24 h); at or above it: from slot 0.
+                floor_slot[i] = T
+                below = float(initial_percent) < min_percent
+                grace = min(T - 1, max(1, int(dev.get('soc_min_slot') or slots_per_day))) if below else 0
+                ev_soc_specs[i]['min_grace'] = grace
+                # Capped at one full battery a day: a forecast above that is a bad
+                # history read (2026-12-18: a Wh meter read as kWh on the first solve
+                # after a restart gave ~10,000 kWh/day), never real driving.
+                learned = dev.get('soc_min_drain_slots')
+                if learned and len(learned) >= T:
+                    # Learned from the car's own SOC history (soc_min.drain_profile_
+                    # from_history) — battery-side already, real timing. Same one-
+                    # battery-a-day sanity cap, applied by scaling the whole profile.
+                    drain = [max(0.0, float(v)) for v in learned[:T]]
+                    per_day = sum(drain) * slots_per_day / T
+                    if per_day > capacity > 0:
+                        drain = [v * capacity / per_day for v in drain]
+                    ev_soc_specs[i]['drain'] = drain
+                    ev_soc_specs[i]['drain_source'] = 'soc_history'
+                else:
+                    ev_soc_specs[i]['drain'] = _soc_min_drain(
+                        min(float(dev.get('soc_min_drain_kwh') or 0.0) * eta_ev, capacity),
+                        dev.get('hour_mask'), T, slots_per_day, day_groups,
+                    )
+                    ev_soc_specs[i]['drain_source'] = 'charge_energy'
+                soc_min_slack_idx[i] = n
+                n += 1
+            else:
+                floor_slot[i] = day0_slots
             track_slots[i] = max(day0_slots, floor_slot[i])
 
         # Opportunistic "bonus" energy — the LP-native form of Greedy Consumption's
@@ -1526,6 +1599,15 @@ class BatteryOptimizer:
                 c_obj[def_col0 + t] += step * r
         for i, idx in bonus_idx.items():
             c_obj[idx:idx + bonus_slots[i]] = -float(deferrable_loads[i]['bonus_value'])
+        # Min-SOC shortfall: each kWh the device ends its rolling window short of its
+        # minimum costs soc_min_value $/kWh. Capped on purpose (the owner's call,
+        # 2026-12-18): above that price it is cheaper to let the EV dip below its
+        # minimum than to buy, e.g. through an Amber price spike.
+        for i, idx in soc_min_slack_idx.items():
+            # The slack is in battery-side kWh (it sits in SOC rows); the max price is per
+            # kWh bought at the plug, and 1 battery kWh takes 1/eta of those.
+            c_obj[idx] = (float(deferrable_loads[i].get('soc_min_value') or _SOC_MIN_DEFAULT_VALUE)
+                          / ev_soc_specs[i]['eta'])
 
         lb = np.zeros(n)
         ub = np.full(n, np.inf)
@@ -1614,6 +1696,12 @@ class BatteryOptimizer:
                     ub[(5+i)*T+t] = dev['max_kw'] * dt * float(mask[t])
             else:
                 ub[(5+i)*T:(5+i)*T+T] = dev['max_kw'] * dt
+            if i in soc_min_slack_idx:
+                # Min-SOC mode has no required energy outside its rolling window, and
+                # nothing past it tracks the SOC ceiling, so a free def_i there would
+                # be an uncapped sink (e.g. for negative-price export). The rolling
+                # replan brings those slots into the window long before they're acted on.
+                ub[(5+i)*T + track_slots[i]:(5+i)*T + T] = 0.0
             if dev.get('fixed'):
                 # "Always run in schedule" (run_mode.py): the mask is a must-run grid,
                 # not an allowance — draw is pinned to exactly the cap in every slot
@@ -1654,8 +1742,14 @@ class BatteryOptimizer:
             # 86% against an 85% ceiling took the whole LP infeasible, silently dropping every
             # deferrable device's forecast to the greedy fallback's flat zero.
             ub[idx:idx+T] = max(ev_soc_specs[i]['max_kwh'], ev_soc_specs[i]['initial_kwh'])
+            if i in soc_min_slack_idx:
+                # A forecast drive can project the SOC below 0 on a long horizon with no
+                # charging available; that must read as a (priced) shortfall, not as an
+                # infeasible solve.
+                lb[idx:idx+T] = -np.inf
         for cb2 in credit_blocks:
             ub[cb2["y_idx"]] = 1.0
+        # (min-SOC slack: lb 0, ub inf — the defaults — nothing to set.)
 
         # Equality constraints: T (energy balance) + T (SOC update) + N per
         # non-truncated day (per-device daily totals — truncated days are a ≤ cap
@@ -1765,7 +1859,9 @@ class BatteryOptimizer:
                 avail_slots = (
                     sum(float(mask[t]) for t in slots) if mask else float(len(slots))
                 )
-                if day_key == today_day_key:
+                if i in soc_min_slack_idx:
+                    requested = 0.0
+                elif day_key == today_day_key:
                     requested = _day0_target_kwh(
                         dev['daily_kwh'], len(slots) / slots_per_day,
                         dev.get('consumed_today_kwh'),
@@ -1816,6 +1912,11 @@ class BatteryOptimizer:
                     (float(target_percent) - spec['initial_percent']) / 100.0 * spec['capacity_kwh'],
                 )
                 requested = gap_kwh / spec['eta']
+            elif i in soc_min_slack_idx:
+                # Min-SOC mode's requirement lives in its per-slot SOC-floor rows (A_ub,
+                # below), which see the forecast driving draw — not in this cumulative
+                # floor, which can't.
+                requested = 0.0
             else:
                 # fslot here IS today's remaining slots (floor_slot's own
                 # docstring), so this is always the day-0 case.
@@ -1830,7 +1931,7 @@ class BatteryOptimizer:
             if requested - ev_target > 1e-6:
                 if headroom < min(requested, deliverable):
                     reason = 'soc_ceiling'
-                elif has_target:
+                elif has_target or i in soc_min_slack_idx:
                     reason = 'deadline_infeasible'
                 else:
                     reason = 'availability_window'
@@ -1854,10 +1955,18 @@ class BatteryOptimizer:
         for i, idx in ev_soc_idx.items():
             spec = ev_soc_specs[i]
             def_col0 = (5 + i) * T
+            drain = spec.get('drain')
             for t in range(track_slots[i]):
                 A_eq[eq_row, idx + t] = 1.0
                 if t == 0:
                     b_eq[eq_row] = spec['initial_kwh']
+                    if i in soc_min_slack_idx:
+                        # Min-SOC mode counts slot 0's draw (unlike the quirk below):
+                        # its floor is driven by these rows, and slot 0 is the only
+                        # slot live control acts on — leaving it out would make every
+                        # replan push the charge one slot later, forever.
+                        A_eq[eq_row, def_col0] = -spec['eta']
+                        b_eq[eq_row] -= drain[0]
                     # Slot 0's draw must count toward the ceiling too — slot 0 is the
                     # slot control acts on right now. (def_i[0] is still left out of
                     # this row, a pre-existing quirk tracked in OPEN_ITEMS.md; the
@@ -1869,7 +1978,7 @@ class BatteryOptimizer:
                     A_eq[eq_row, def_col0 + t] = -spec['eta']
                     if i in bonus_idx:
                         A_eq[eq_row, bonus_idx[i] + t] = -spec['eta']
-                    b_eq[eq_row] = 0.0
+                    b_eq[eq_row] = -drain[t] if drain else 0.0
                 eq_row += 1
 
         # Cap-tranche linking: imp[t] (or exp[t]) = free[t] + over[t] for every hour
@@ -1953,6 +2062,7 @@ class BatteryOptimizer:
         n_ub = (
             term_rows + len(demand_hours) + ngc_rows + len(gcc_slots) + len(cap_day_groups)
             + credit_rows + len(daily_ub_specs) + n_ev_soc + bonus_rows
+            + sum(T - ev_soc_specs[i]['min_grace'] for i in soc_min_slack_idx)
         )
         A_ub = lil_matrix((n_ub, n)) if n_ub else None
         b_ub = np.zeros(n_ub) if n_ub else None
@@ -1977,6 +2087,20 @@ class BatteryOptimizer:
                 A_ub[r, def_col0 + t] = -1.0
             b_ub[r] = -ev_day0_target.get(i, 0.0)
             r += 1
+        # Min-SOC floor: ev_soc[t] + shortfall >= min_kwh for every slot from the recovery
+        # grace on. ONE shortfall variable per device (the worst dip), priced at
+        # soc_min_value $/kWh — so the plan pays at most that much per kWh to hold the
+        # minimum, and is free to wait for cheaper/sunnier slots as long as the projected
+        # SOC (after the forecast driving draw) never dips below it.
+        for i, sidx in soc_min_slack_idx.items():
+            spec = ev_soc_specs[i]
+            min_kwh = spec['capacity_kwh'] * spec['min_percent'] / 100.0
+            idx = ev_soc_idx[i]
+            for t in range(spec['min_grace'], T):
+                A_ub[r, idx + t] = -1.0
+                A_ub[r, sidx] = -1.0
+                b_ub[r] = -min_kwh
+                r += 1
         for t in demand_hours:
             # P is peak kW; import[t] is energy per slot → power = energy / dt.
             A_ub[r, I+t]   =  1.0 / dt
@@ -2182,6 +2306,10 @@ class BatteryOptimizer:
                 per_dev = row.get('deferrable_per_device') or []
                 e = per_dev[i] if i < len(per_dev) else 0.0
                 soc_kwh = min(spec['max_kwh'], soc_kwh + spec['eta'] * e)
+                if spec.get('drain'):
+                    # Min-SOC mode: the planned curve includes the forecast drive, so the
+                    # dashed line shows the dip the floor is protecting against.
+                    soc_kwh = max(0.0, soc_kwh - spec['drain'][t])
 
         # Show the EFFECTIVE (post-clamp) target, not just the requested one — the
         # unqualified requested figure made a window-clamped boost look like it had
@@ -2312,6 +2440,20 @@ class BatteryOptimizer:
                 # True when this status reflects an ad-hoc grid_lens.set_charge_target
                 # deadline rather than the plain day-0 ceiling/Today-Boost mechanism.
                 'charge_target_active': bool(has_target),
+                # Long-term minimum SOC mode (soc_min.py): the floor above is only the
+                # gap below min_percent, recovered within the rolling window, and
+                # soft — min_shortfall_kwh is what the plan chose NOT to buy at
+                # soc_min_value $/kWh (0 when the minimum is met).
+                'min_percent': spec.get('min_percent', 0.0),
+                # Where the forecast driving draw came from ('soc_history' = learned
+                # from the car's SOC sensor; 'charge_energy' = 14-day charge average
+                # spread over the schedule's away slots) and its size, for checking.
+                'drain_source': spec.get('drain_source'),
+                'drain_kwh_horizon': round(sum(spec.get('drain') or []), 3),
+                'min_shortfall_kwh': (
+                    max(0.0, float(x[soc_min_slack_idx[i]])) / spec['eta']  # plug-side kWh
+                    if i in soc_min_slack_idx else 0.0
+                ),
             })
 
         return {

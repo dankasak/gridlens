@@ -852,6 +852,26 @@ export function resolveBoostEidFor(hass, energyEntity) {
   return null;
 }
 
+// Long-term minimum SOC (soc_min.py) for an SOC-tracked device: role 'percent' is the
+// minimum itself, 'value' its $/kWh price cap. Joined on its own soc_min_sensor_id so
+// resolveBoostEidFor (deferrable_sensor_id) can never mistake it for a boost.
+export function resolveMinSocEidFor(hass, energyEntity, role = 'percent') {
+  if (!hass || !energyEntity) return null;
+  for (const eid of Object.keys(hass.states)) {
+    if (!eid.startsWith('number.')) continue;
+    const a = hass.states[eid].attributes || {};
+    if (a.soc_min_sensor_id === energyEntity && a.soc_min_role === role) return eid;
+  }
+  return null;
+}
+
+// The active minimum SOC % for a row, or 0 when unset/off.
+export function minSocPercent(hass, r) {
+  const st = r && r.minSocEid && hass.states[r.minSocEid];
+  const v = st ? parseFloat(st.state) : NaN;
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
+
 export function resolveChargeTargetPercentEidFor(hass, energyEntity) {
   if (!hass || !energyEntity) return null;
   for (const eid of Object.keys(hass.states)) {
@@ -1258,6 +1278,7 @@ export function resolveLoadControlRows(hass, devices) {
       gsEid: greedySwitchFor(hass, phys, 'greedy_schedule'),
       gfEid: greedySwitchFor(hass, phys, 'greedy_surplus'),
       boostEid: resolveBoostEidFor(hass, d.energy_entity),
+      minSocEid: resolveMinSocEidFor(hass, d.energy_entity),
       maxCurEid: maxCurrentFor(hass, d),
       // Unlike every other *Eid above, not resolved by scanning hass.states for a join-key
       // match — sensor.py's _build_deferrable_loads() already publishes it directly on the
@@ -1796,6 +1817,28 @@ export function boostInputHtml(hass, r, d, opts = {}) {
         value="${shown}">
       <span class="${p('boost-unit')}">kWh</span>
       ${over ? `<span class="${p('boost-cap')}">max ${ceiling.toFixed(1)}</span>` : ''}
+    </div>`;
+}
+
+// Long-term minimum SOC input (soc_min.py) — SOC-tracked devices only. Reuses the Today
+// Boost input's classes, so both cards' existing boost-input change handlers commit it
+// (a plain number.set_value on data-eid) with no extra wiring.
+export function minSocInputHtml(hass, r, d, opts = {}) {
+  const p = (n) => `${opts.prefix || ''}${n}`;
+  if (!r.minSocEid || !hass.states[r.minSocEid]) return '';
+  const st = hass.states[r.minSocEid];
+  const val = parseFloat(st.state);
+  const shown = Number.isFinite(val) ? val : 0;
+  const tip = 'Long-term minimum SOC — 0 = off (charge the usual daily amount). Set, the '
+    + 'optimiser forecasts the charge level allowing for usual driving and only charges '
+    + 'when it would dip below this (ahead of time, cheapest hours first), plus any solar '
+    + 'surplus — the daily target is not used.';
+  return `
+    <div class="${p('boost')}${shown > 0 ? ' active' : ''}" tabindex="0" data-tip="${esc(tip)}">
+      <span class="${p('boost-unit')}">min</span>
+      <input type="number" class="${p('boost-input')}" data-eid="${esc(r.minSocEid)}"
+        min="0" max="100" step="5" value="${shown}">
+      <span class="${p('boost-unit')}">%</span>
     </div>`;
 }
 
