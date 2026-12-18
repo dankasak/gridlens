@@ -2098,10 +2098,30 @@ class PlanCalculator:
         if archive is None:
             return {}
         try:
-            return await archive.async_get_range(start_date.date(), end_date.date())
+            days = await archive.async_get_range(start_date.date(), end_date.date())
         except Exception as exc:  # noqa: BLE001 — a broken archive must not kill the calc
             _LOGGER.debug("Sub-hourly energy archive lookup failed: %s", exc)
             return {}
+        return self._slice_archive(days, start_date, end_date)
+
+    @staticmethod
+    def _slice_archive(archive: dict | None, start: datetime, end: datetime) -> dict:
+        """Archive days whose local date falls in [start, end).
+
+        `async_get_range` is inclusive of its end day, so a window ending at
+        local midnight (the usual `end_date=<day after>T00:00`) used to pull in
+        one extra whole day, which was then priced on top of the period: +1.95 kWh
+        import and ~20 kWh export on the owner's 8 Nov–7 Dec AGL bill
+        (2026-12-11). The same slice gives each plan-switch segment only its own
+        days. Before this, every segment got the whole window's archive and
+        priced archived days once per segment.
+        """
+        if not archive:
+            return {}
+        tz = local_tz()
+        first = start.astimezone(tz).date().isoformat()
+        last = (end.astimezone(tz) - timedelta(microseconds=1)).date().isoformat()
+        return {k: v for k, v in archive.items() if first <= k <= last}
 
     def _calculate_actual_conditional_credits(
         self, plan, usage_data: list[dict], actual_days: int,
@@ -2260,7 +2280,7 @@ class PlanCalculator:
                 pea_result=seg_pea,
                 export_fine_data=seg_export_fine,
                 cl_devices=cl_devices,
-                subhourly_archive=subhourly_archive,
+                subhourly_archive=self._slice_archive(subhourly_archive, seg_start, seg_end),
             )
             seg_details.append({
                 'plan_name': plan_name,
@@ -2511,6 +2531,12 @@ class PlanCalculator:
             # plan was actually held that day), since the archive stores raw
             # energy, not a rate-bucketed split. covered_hours then lets the
             # hourly loop below skip exactly the hours already priced this way.
+            #
+            # Every archived slot is priced. An hour holds TWO 30-minute slots, so
+            # covered_hours must not be consulted inside this loop: doing so (as
+            # this did until 2026-12-11) priced only the first non-zero slot of
+            # each hour and silently dropped the second — 165 kWh of real import
+            # became 90 kWh on the owner's Nov–Dec AGL bill check.
             covered_hours: set = set()
             if subhourly_archive:
                 for day_iso in subhourly_archive:
@@ -2519,10 +2545,7 @@ class PlanCalculator:
                         continue
                     for d in recs:
                         local_dt = d['timestamp'].astimezone(tz)
-                        hour_key = local_dt.replace(minute=0, second=0, microsecond=0)
-                        if hour_key in covered_hours:
-                            continue
-                        covered_hours.add(hour_key)
+                        covered_hours.add(local_dt.replace(minute=0, second=0, microsecond=0))
                         kwh = d['value']
                         total_import_kwh += kwh
                         for rate, part_kwh, tier_label in self._split_capped_kwh(
@@ -2904,7 +2927,13 @@ class PlanCalculator:
             # under ANY plan (the raw energy isn't rate-bucketed), so it benefits
             # ranking an alternative plan against this household's own history,
             # not just re-pricing whichever plan was actually held that day.
+            #
+            # Skip only hours the 5-minute data already priced (fine_hours, frozen
+            # before this loop) — never hours this loop itself just touched, or the
+            # second 30-minute slot of every hour is dropped (same bug as the
+            # import side, fixed 2026-12-11).
             if subhourly_archive:
+                fine_hours = frozenset(covered_hours)
                 for day_iso in subhourly_archive:
                     recs = self._archived_fine_records(day_iso, "export", subhourly_archive, tz)
                     if not recs:
@@ -2912,7 +2941,7 @@ class PlanCalculator:
                     for d in recs:
                         local_dt = d['timestamp'].astimezone(tz)
                         hour_key = local_dt.replace(minute=0, second=0, microsecond=0)
-                        if hour_key in covered_hours:
+                        if hour_key in fine_hours:
                             continue
                         covered_hours.add(hour_key)
                         for rate, part_kwh, tier_label in self._split_capped_kwh(
