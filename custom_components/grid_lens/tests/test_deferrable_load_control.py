@@ -51,6 +51,7 @@ def _install_stubs() -> None:
     util = _mod("homeassistant.util")
     dt = _mod("homeassistant.util.dt")
     dt.now = lambda: _NOW[0]
+    dt.as_local = lambda d: d  # tests run in UTC; slot lookup uses the datetime as-is
     util.dt = dt
     ha.util = util
 
@@ -98,6 +99,8 @@ def _bootstrap():
     # Real reoptimize.py — only needs the already-stubbed homeassistant.core.HomeAssistant
     # (type hint only) and gl.const, so it loads for real rather than needing a fake.
     _load(os.path.join(_COMPONENT, "reoptimize.py"), "gl.reoptimize", package="gl")
+    _load(os.path.join(_COMPONENT, "run_mode.py"), "gl.run_mode", package="gl")
+    _load(os.path.join(_COMPONENT, "schedule_grid.py"), "gl.schedule_grid", package="gl")
     lc = _load(os.path.join(_COMPONENT, "control", "load_controller.py"),
                "gl.control.load_controller", package="gl.control")
     lcm = _load(os.path.join(_COMPONENT, "control", "load_control_manager.py"),
@@ -434,6 +437,94 @@ async def _run_forecast_only_device_uncontrolled():
     assert m.controllers == {}
 
 
+# ---------------------------------------------------- always run in schedule (run_mode.py)
+class _FakeRunStore:
+    def __init__(self, mode):
+        self.mode = mode
+
+    def cached_mode(self, sensor_id):
+        return self.mode
+
+
+class _FakeSchedStore:
+    def __init__(self, week):
+        self.week = week
+
+    def cached(self, sensor_id):
+        return self.week
+
+
+def _week_painted(start_slot, end_slot):
+    """Every day painted for half-hour slots [start_slot, end_slot)."""
+    return [[1 if start_slot <= s < end_slot else 0 for s in range(48)] for _ in range(7)]
+
+
+def _mgr_always(mode="always", week=None):
+    m, hass = _mgr()
+    hass.data = {"grid_lens": {
+        "e1_run_modes": _FakeRunStore(mode),
+        "e1_deferrable_schedules": _FakeSchedStore(week),
+    }}
+    return m, hass
+
+
+async def _run_always_run_follows_painted_grid():
+    """_T0 is 12:00 (slot 24). Painted 12:00-13:00: on, whatever the plan says; then off
+    at 13:00 with no min-on debounce (a timer, not an optimisation)."""
+    m, hass = _mgr_always(week=_week_painted(24, 26))
+    _NOW[0] = _T0
+    off_plan = [DispatchInterval(start=_T0 - timedelta(minutes=1), action=BatteryAction.SELF_USE,
+                                 deferrable_w=[0.0])]
+    m.set_plan(off_plan, updated_at=_T0)
+    await m.set_entitled(True)
+    await m.enable(0)
+    assert len(_turn_ons(hass)) == 1, "painted slot must turn it on even though the plan says 0"
+    assert m.controllers[0]._note == "always_run_on"
+    hass.states.set("switch.pool", "on")
+    t = _T0 + timedelta(minutes=60)  # 13:00, unpainted; only 60 min on — still switches off
+    _NOW[0] = t
+    m.set_plan([DispatchInterval(start=t - timedelta(minutes=1), action=BatteryAction.SELF_USE,
+                                 deferrable_w=[2000.0])], updated_at=t)
+    await m._tick(t)
+    assert len(_turn_offs(hass)) == 1, "unpainted slot must turn it off even though the plan says on"
+    assert m.controllers[0]._note == "always_run_off"
+
+
+async def _run_always_run_survives_stale_plan():
+    """A stale/missing plan leaves ordinary loads as-is, but an always-run load keeps
+    following its painted grid — an LP fallback plans it at 0."""
+    m, hass = _mgr_always(week=_week_painted(24, 26))
+    _NOW[0] = _T0
+    m.set_plan(_plan_on(_T0), updated_at=_T0 - timedelta(hours=2))  # stale
+    await m.set_entitled(True)
+    await m.enable(0)
+    assert len(_turn_ons(hass)) == 1
+
+
+async def _run_always_run_unpainted_falls_back():
+    """Always mode with no painted grid behaves exactly like optimise mode."""
+    m, hass = _mgr_always(week=None)
+    _NOW[0] = _T0
+    m.set_plan(_plan_on(_T0), updated_at=_T0 - timedelta(hours=2))  # stale -> leave as-is
+    await m.set_entitled(True)
+    await m.enable(0)
+    assert hass.services.calls == []
+    assert m._always_run_now(0, _T0) is None
+
+
+async def _run_always_run_yields_to_override():
+    m, hass = _mgr_always(week=_week_painted(24, 26))
+    _NOW[0] = _T0
+    m.set_plan(_plan_on(_T0), updated_at=_T0)
+    await m.set_entitled(True)
+    await m.enable(0)
+    await m.set_override(0, "off")
+    hass.states.set("switch.pool", "off")
+    n_on = len(_turn_ons(hass))
+    await m._tick(_T0 + timedelta(minutes=5))
+    assert len(_turn_ons(hass)) == n_on, "Force Off must beat the always-run schedule"
+
+
 def _run_async(coro):
     asyncio.new_event_loop().run_until_complete(coro())
 
@@ -460,6 +551,10 @@ if __name__ == "__main__":
         ("stale_plan_leaves_as_is", lambda: _run_async(_run_stale_plan_leaves_as_is)),
         ("hass_stop_leaves_as_is", lambda: _run_async(_run_hass_stop_leaves_as_is)),
         ("forecast_only_uncontrolled", lambda: _run_async(_run_forecast_only_device_uncontrolled)),
+        ("always_run_follows_painted_grid", lambda: _run_async(_run_always_run_follows_painted_grid)),
+        ("always_run_survives_stale_plan", lambda: _run_async(_run_always_run_survives_stale_plan)),
+        ("always_run_unpainted_falls_back", lambda: _run_async(_run_always_run_unpainted_falls_back)),
+        ("always_run_yields_to_override", lambda: _run_async(_run_always_run_yields_to_override)),
     ]
     passed = 0
     for name, fn in tests:

@@ -627,19 +627,25 @@ class LoadControlManager:
         now = now or dt_util.now()
         if not any(self._enabled.values()):
             return
-        if self._plan is None:
-            return  # nothing to act on yet — leave loads as-is
-        if self._plan_is_stale(now):
-            if not self._degraded:
-                _LOGGER.warning("Load control: plan stale — leaving loads as-is until a fresh plan")
-                self._degraded = True
-            return
+        no_plan = self._plan is None
+        stale = not no_plan and self._plan_is_stale(now)
+        if stale and not self._degraded:
+            _LOGGER.warning("Load control: plan stale — leaving loads as-is until a fresh plan")
+            self._degraded = True
         for i in list(self._enabled):
-            if self._enabled[i]:
-                await self._tick_device(i, now)
+            if not self._enabled[i]:
+                continue
+            # "Always run in schedule" devices follow their painted grid, not the plan,
+            # so they keep running through a missing/stale plan (or an LP that fell back
+            # to its deferrable-blind greedy, which plans them at 0). Everything else is
+            # left as-is until a fresh plan, as before.
+            if (no_plan or stale) and self._always_run_now(i, now) is None:
+                continue
+            await self._tick_device(i, now)
 
     async def _tick_device(self, index: int, now: datetime) -> None:
-        if self._plan is None or self._plan_is_stale(now):
+        fixed_on = self._always_run_now(index, now)
+        if fixed_on is None and (self._plan is None or self._plan_is_stale(now)):
             return  # leave as-is
         controller = self.controllers[index]
         current = self._current_interval(now)
@@ -680,6 +686,10 @@ class LoadControlManager:
                 device_w=self._read_device_power_w(index) or 0.0,
                 discharge_w=max(0.0, -(self._read_battery_net_power_w() or 0.0)),
                 battery_needs_priority=self._battery_needs_priority(),
+                # Only on/off controllers take this (_always_run_now is None for every
+                # modulating device) — passing it unconditionally broke
+                # ModulatingLoadController.apply's signature on every tick.
+                **({"fixed_on": fixed_on} if fixed_on is not None else {}),
             )
             # Bonus attribution's write-back (see _bonus_attribution's docstring):
             # conditions #1/#2 above may already have claimed greedy_reason, in which case
@@ -1263,6 +1273,33 @@ class LoadControlManager:
         reading, and the caller treats it as a 0 contribution rather than aborting, since the
         surplus figure is still directionally right without it."""
         return self._read_power_w(self._device_power_sensors.get(index, ""))
+
+    def _always_run_now(self, index: int, now: datetime) -> Optional[bool]:
+        """For a device in "Always run in schedule" mode (run_mode.py) with a painted
+        weekly grid: is the current half-hour painted? None = not in that mode (or no
+        grid painted, or a modulating device), so the normal plan/greedy path applies.
+        Sync, from the stores' preloaded caches — the run-mode and schedule stores are
+        both loaded at setup before this manager exists."""
+        if self.is_modulating(index):
+            return None
+        sensor_id = self._sensor_ids[index] if index < len(self._sensor_ids) else ""
+        if not sensor_id:
+            return None
+        data = (getattr(self.hass, "data", None) or {}).get(DOMAIN, {})
+        run_store = data.get(f"{self.entry.entry_id}_run_modes")
+        sched_store = data.get(f"{self.entry.entry_id}_deferrable_schedules")
+        if run_store is None or sched_store is None:
+            return None
+        from ..run_mode import MODE_ALWAYS
+        from ..schedule_grid import slot_allowed
+
+        if run_store.cached_mode(sensor_id) != MODE_ALWAYS:
+            return None
+        week = sched_store.cached(sensor_id)
+        if week is None:
+            return None
+        local = dt_util.as_local(now)
+        return slot_allowed(week, local.weekday(), local.hour, local.minute)
 
     async def _schedule_allows_now(self, index: int, now: datetime) -> bool:
         """Does device ``index``'s stored weekly schedule (dashboard schedule editor)

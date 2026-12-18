@@ -131,6 +131,11 @@
         <h2 id="schedules">Allowed run times</h2>
         <p>Each deferrable load has a weekly schedule — a per-weekday, half-hourly grid of when that appliance is <strong>allowed</strong> to run. Grid Lens picks the cheapest half-hours <em>inside</em> your rules; it never runs a load outside them.</p>
         <p>Edit it on the <strong>Allowed Run Times</strong> card on the Grid Lens dashboard by painting hours with the mouse. A pool pump might be daytime-only; an EV charger might be unrestricted.</p>
+        <p>Above each grid are two per-load controls:</p>
+        <ul>
+          <li><strong>Optimise / Always run.</strong> <em>Optimise</em> (the default) is what's described above: painted hours are when the load <em>may</em> run. <em>Always run</em> turns the painted hours into a timer: the load is on for every painted half-hour and off for every other one, whatever the price or battery state. Use it for a pool pump that has to filter at set times. Grid Lens still plans the battery around it, and a manual On/Off override still wins. Always run needs a saved schedule; until you paint and save one, the load is optimised as usual.</li>
+          <li><strong>Run … h/day</strong> (Optimise mode only). Set it and Grid Lens runs the load for that many hours a day, at the cheapest painted times, instead of working out a daily kWh figure from its usage history. Progress counts the time the load's switch was actually on today, so a pump that draws less than its rated power still gets the full hours. Leave it blank to use the usage history. A Today Boost (in kWh) still beats it for the day it's set.</li>
+        </ul>
         <div class="note">
           <strong>Note:</strong> the optimiser plans forward from <em>now</em>, not from midnight, so its first day spans two weekdays. Anywhere Grid Lens shows you "hours available", it means the next 24 hours — not a calendar day.
         </div>

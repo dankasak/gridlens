@@ -1385,6 +1385,8 @@ export function greedyLine(a, opts = {}) {
       ? 'suppressed by a manual override'
       : a.greedy_blocked === 'battery_priority'
       ? 'home battery is empty and not charging — it gets any solar first'
+      : a.greedy_blocked === 'always_run'
+      ? 'not used — this load always runs on its painted schedule'
       : 'outside this load\'s availability window';
     return `<div class="${p('greedy-line')}">Greedy: armed, ${why}</div>`;
   }

@@ -24,12 +24,21 @@
  * cells are an empty neutral — state is fill-vs-empty (large lightness difference),
  * never hue-vs-hue.
  *
+ * Run mode + daily hours (2026-12-18): each device row also carries a mode toggle —
+ * "Optimise" (painted = allowed, the LP picks when) or "Always run" (painted = must
+ * run: on in every painted half-hour, off otherwise — a pool pump on a timer) — and,
+ * in Optimise mode, a "hours/day" box (0 = use the kWh history). Both are plain HA
+ * entities (select.*_run_mode / number.*_daily_run_hours) found by their
+ * `run_mode_sensor_id` attribute (NOT deferrable_sensor_id — see select.py), so a
+ * device without them (modulating EV charger, older integration build) just shows
+ * no toggle.
+ *
  * Config:
  *   type: custom:grid-lens-defer-schedule-card
  *   title: Allowed Run Times            (optional)
  *   source_entity: sensor.xyz           (optional — pin the GridLens sensor to read)
  */
-import { STYLE, esc, deferColorFor, detectDark } from './grid-lens-chart-common.js?v=20261105a';
+import { STYLE, esc, deferColorFor, detectDark } from './grid-lens-chart-common.js?v=20261218a';
 
 const DAY_LABELS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const SLOTS = 48; // half-hour resolution
@@ -53,6 +62,19 @@ function weeksEqual(a, b) {
     for (let s = 0; s < SLOTS; s++) if ((a[d][s] ? 1 : 0) !== (b[d][s] ? 1 : 0)) return false;
   }
   return true;
+}
+
+// The device's run-mode select / run-hours number, by fingerprint (see header).
+function resolveRunEntities(hass, energyEntity) {
+  const out = { mode: null, hours: null };
+  if (!hass || !energyEntity) return out;
+  for (const eid of Object.keys(hass.states)) {
+    const a = hass.states[eid].attributes || {};
+    if (a.run_mode_sensor_id !== energyEntity) continue;
+    if (eid.startsWith('select.') && a.run_mode_role === 'select') out.mode = out.mode || eid;
+    else if (eid.startsWith('number.') && a.run_hours_role === 'number') out.hours = out.hours || eid;
+  }
+  return out;
 }
 
 function slotLabel(s) {
@@ -136,9 +158,22 @@ class GridLensDeferScheduleCard extends HTMLElement {
       }
     }
 
+    this._run = {};
+    for (const d of devices) {
+      const ents = resolveRunEntities(hass, d.energy_entity);
+      const modeSt = ents.mode && hass.states[ents.mode];
+      const hoursSt = ents.hours && hass.states[ents.hours];
+      this._run[d.energy_entity] = {
+        modeEid: ents.mode,
+        hoursEid: ents.hours,
+        always: !!(modeSt && modeSt.attributes && modeSt.attributes.run_mode === 'always'),
+        hours: hoursSt ? Number(hoursSt.state) || 0 : 0,
+      };
+    }
     const sig = devices.map((d) => {
       const e = this._edit[d.energy_entity] || {};
-      return `${d.energy_entity}|${e.dirty}|${e.hasStored}|${JSON.stringify(e.baseline || null)}`;
+      const r = this._run[d.energy_entity] || {};
+      return `${d.energy_entity}|${e.dirty}|${e.hasStored}|${JSON.stringify(e.baseline || null)}|${r.modeEid}|${r.always}|${r.hours}`;
     }).join(',') + `#${devices.length}`;
     if (sig !== this._sig) { this._sig = sig; this._devices = devices; this._paint(); }
   }
@@ -173,6 +208,16 @@ class GridLensDeferScheduleCard extends HTMLElement {
         .btn.linkish { border-color: transparent; background: transparent; color: var(--ink2);
                        text-decoration: underline; padding: 4px 4px; font-weight: 500; }
         .hint { font-size: 11px; color: var(--ink2); margin-top: 10px; }
+        .run { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 6px;
+               font-size: 11.5px; color: var(--ink2); }
+        .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+        .seg button { font: inherit; font-size: 11.5px; font-weight: 600; padding: 3px 10px; border: 0;
+                      background: var(--plane); color: var(--ink2); cursor: pointer; }
+        .seg button.sel { background: var(--ink); color: var(--card-bg, #fff); }
+        .hrs { display: inline-flex; align-items: center; gap: 5px; }
+        .hrs input { width: 52px; font: inherit; font-size: 12px; padding: 2px 5px; border-radius: 6px;
+                     border: 1px solid var(--border); background: var(--plane); color: var(--ink); }
+        .warn { color: var(--warn, #b26a00); }
       </style>
       <div class="card"><div class="body"></div></div>
     `;
@@ -212,9 +257,28 @@ class GridLensDeferScheduleCard extends HTMLElement {
         }).join('');
         return `<div class="dlab${dIdx === todayRow ? ' today' : ''}">${DAY_LABELS[dIdx]}</div>${cells}`;
       }).join('');
-      const stateTxt = edit.dirty
+      const run = (this._run && this._run[key]) || {};
+      let stateTxt = edit.dirty
         ? 'Unsaved changes'
         : (edit.hasStored ? 'Weekly schedule active' : 'Using default (same hours every day)');
+      if (run.always && !edit.hasStored && !edit.dirty) {
+        stateTxt = '<span class="warn">Always run needs painted hours — until a schedule is saved this load is optimised as usual</span>';
+      } else if (run.always && !edit.dirty) {
+        stateTxt = 'Always runs in the painted hours, off otherwise';
+      }
+      const runRow = run.modeEid ? `
+          <div class="run">
+            <span class="seg">
+              <button data-run="optimise" data-k="${esc(key)}" class="${run.always ? '' : 'sel'}"
+                title="Painted hours are when it MAY run — Grid Lens picks the cheapest">Optimise</button>
+              <button data-run="always" data-k="${esc(key)}" class="${run.always ? 'sel' : ''}"
+                title="Runs in every painted half-hour and never outside them, whatever the price">Always run</button>
+            </span>
+            ${!run.always && run.hoursEid ? `
+            <label class="hrs">Run <input type="number" min="0" max="24" step="0.5" data-hrs="${esc(key)}"
+                value="${run.hours || ''}" placeholder="auto"> h/day
+              <span>${run.hours ? '' : '(blank = from usage history)'}</span></label>` : ''}
+          </div>` : '';
       const btns = [
         edit.dirty ? `<button class="btn primary" data-act="save" data-k="${esc(key)}">Save</button>` : '',
         edit.dirty ? `<button class="btn" data-act="discard" data-k="${esc(key)}">Discard</button>` : '',
@@ -224,13 +288,16 @@ class GridLensDeferScheduleCard extends HTMLElement {
       return `
         <div class="dev">
           <div class="nm"><span class="dot" style="background:${color}"></span>${esc(d.name || key)}</div>
+          ${runRow}
           <div class="gridwrap"><div class="sched">${hourLabels}${rows}</div></div>
           <div class="ft"><span class="state">${stateTxt}</span>${btns}</div>
         </div>`;
     }).join('');
 
     body.innerHTML = header + blocks +
-      `<div class="hint">Blocked hours are never scheduled by the optimizer. For an immediate
+      `<div class="hint"><b>Optimise</b>: blocked hours are never scheduled by the optimizer, and
+       it picks the cheapest of the painted ones. <b>Always run</b>: the load is on for every
+       painted half-hour and off otherwise, whatever the price. For an immediate
        stop/start of a load that is under Grid Lens control, use the override buttons on the
        Deferrable Loads card instead.</div>`;
 
@@ -252,6 +319,23 @@ class GridLensDeferScheduleCard extends HTMLElement {
         const k = el.getAttribute('data-k');
         if (k !== this._painting.key) return;
         this._setCell(k, +el.getAttribute('data-d'), +el.getAttribute('data-h'), this._painting.value);
+      });
+    });
+    body.querySelectorAll('.seg button').forEach((el) => {
+      el.addEventListener('click', () => {
+        const run = this._run[el.getAttribute('data-k')];
+        if (!run || !run.modeEid) return;
+        const option = el.getAttribute('data-run') === 'always'
+          ? 'Always run in schedule' : 'Optimise within schedule';
+        this._hass.callService('select', 'select_option', { entity_id: run.modeEid, option });
+      });
+    });
+    body.querySelectorAll('input[data-hrs]').forEach((el) => {
+      el.addEventListener('change', () => {
+        const run = this._run[el.getAttribute('data-hrs')];
+        if (!run || !run.hoursEid) return;
+        const v = Math.max(0, Math.min(24, Number(el.value) || 0));
+        this._hass.callService('number', 'set_value', { entity_id: run.hoursEid, value: v });
       });
     });
     body.querySelectorAll('.btn').forEach((el) => {

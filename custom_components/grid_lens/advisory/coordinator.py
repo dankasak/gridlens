@@ -335,7 +335,8 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
                 dev["consumed_today_kwh"] = await self._consumed_today_kwh(
                     calc, dev.get("sensor_id", "")
                 )
-            scaled = await self._apply_daily_targets(defs or [])
+            defs = await self._apply_run_hours(defs or [])
+            scaled = await self._apply_daily_targets(defs)
             return await self._apply_overrides(scaled)
         except Exception as err:  # noqa: BLE001
             _LOGGER.warning("Advisory: deferrable device params unavailable: %s", err)
@@ -375,6 +376,65 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
         if state_obj and state_obj.attributes.get("unit_of_measurement") == "Wh":
             divisor = 1000.0
         return sum(d["value"] for d in raw) / divisor
+
+    async def _apply_run_hours(self, defs: list) -> list:
+        """For a device with a daily run-hours target (run_mode.py — daily_kwh is
+        already hours × max_kw, set in plan_calculator._get_deferrable_data), measure
+        today's progress in HOURS from the control entity's real on-time and express
+        it as consumed_today_kwh = runtime × max_kw, so the LP's day-0 remainder is
+        (target hours − hours run) × max_kw. Energy-based progress would overrun a
+        pump that draws less than its rated max kW — the user asked for hours.
+
+        The energy-measured figure is kept as _energy_consumed_today_kwh so a Today
+        Boost (a kWh target, _apply_overrides) can put it back. No control entity, or
+        the history lookup fails → the energy figure stays (never blocks planning)."""
+        out = []
+        for dev in defs:
+            hours = float(dev.get("run_hours") or 0.0)
+            ctrl = dev.get("control_entity") or ""
+            max_kw = float(dev.get("max_kw") or 0.0)
+            if hours > 0 and ctrl and max_kw > 0:
+                runtime = await self._runtime_today_hours(ctrl)
+                if runtime is not None:
+                    dev = {
+                        **dev,
+                        "_energy_consumed_today_kwh": dev.get("consumed_today_kwh"),
+                        "consumed_today_kwh": runtime * max_kw,
+                        "run_hours_today": runtime,
+                    }
+            out.append(dev)
+        return out
+
+    async def _runtime_today_hours(self, entity_id: str) -> float | None:
+        """Hours ``entity_id`` has been on since local midnight, from the recorder's
+        state history. ``on`` for a switch; any state but off/unavailable/unknown for a
+        climate entity (heat/cool/auto… are all "running" for this purpose)."""
+        from homeassistant.components.recorder import history
+        from .. import run_mode as rm
+
+        start = dt_util.as_utc(dt_util.start_of_local_day())
+        end = dt_util.utcnow()
+        is_climate = entity_id.startswith("climate.")
+
+        def _is_on(state: str) -> bool:
+            if is_climate:
+                return state not in ("off", "unavailable", "unknown", "")
+            return state == "on"
+
+        try:
+            changes = await get_instance(self.hass).async_add_executor_job(
+                lambda: history.state_changes_during_period(
+                    self.hass, start, end, entity_id,
+                    no_attributes=True, include_start_time_state=True,
+                )
+            )
+        except Exception as err:  # noqa: BLE001 — must never block planning
+            _LOGGER.debug("Advisory: runtime lookup failed for %s: %s", entity_id, err)
+            return None
+        states = [
+            (max(st.last_changed, start), st.state) for st in changes.get(entity_id, [])
+        ]
+        return rm.runtime_hours(rm.on_intervals(states, end, _is_on), start, end)
 
     async def _apply_daily_targets(self, defs: list) -> list:
         """Scale each device's historical daily_kwh by its Daily Target percent
@@ -443,6 +503,10 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
                 )
                 self._warn_if_unreachable(dev, override)
                 dev = {**dev, "daily_kwh": override}
+                if "_energy_consumed_today_kwh" in dev:
+                    # A kWh boost beats a run-hours target, so today's progress goes
+                    # back to being measured in kWh too (see _apply_run_hours).
+                    dev["consumed_today_kwh"] = dev["_energy_consumed_today_kwh"]
             out.append(dev)
         return out
 
@@ -694,6 +758,12 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
             override = self._device_override(dev.get("sensor_id", ""))
             if override == "off":
                 mask = [0] * bundle.slots
+            # "Always run in schedule" (run_mode.py): the painted grid is must-run, so
+            # the LP pins the device to it (battery_optimizer's 'fixed'). Only with a
+            # painted grid — unpainted, the device keeps optimise behaviour rather than
+            # being guessed at 24/7 or never. Force On/Off still wins live
+            # (load_control_manager); a Force Off mask above pins the plan to zero.
+            fixed = dev.get("run_mode") == "always" and week is not None
             # No "elif override == 'on'" branch — see this method's docstring
             # (reverted 2026-10-14): Force On must not force the schedule mask
             # open too. It still actuates the device live regardless of mask
@@ -718,9 +788,11 @@ class AdvisoryCoordinator(DataUpdateCoordinator):
                         # plan this device is actually commanded against.
                         "bonus_value": (
                             _BONUS_VALUE_PER_KWH
-                            if self._device_bonus_eligible(dev.get("sensor_id", ""))
+                            if not fixed
+                            and self._device_bonus_eligible(dev.get("sensor_id", ""))
                             else 0.0
                         ),
+                        "fixed": fixed,
                         **soc_kwargs})
         return out
 

@@ -2596,6 +2596,38 @@ Loads dashboard card; it self-clears once every such device has a schedule paint
 only prompts — it doesn't change LP behaviour or force a default schedule, and a
 `switch.*`-controlled device (pool pump, EV charger) is never flagged.
 
+**Run mode + daily run hours** (added 2026-12-18, `run_mode.py`, `run_mode_store.py`).
+Two per-device settings, both plain entities so automations can drive them, and both on
+the schedule card above each grid:
+- `select.*_run_mode` — **Optimise within schedule** (default; everything above) or
+  **Always run in schedule**: the painted grid becomes *must-run*, a timer (pool-pump
+  use-case). On for every painted half-hour, off for every unpainted one, no price, battery
+  or greedy decision. The LP gets `fixed: True` (`advisory/coordinator.py`
+  `_deferrable_for_horizon`, and `plan_calculator`'s plan-comparison mask builder), which
+  pins `def_i[t]` to `max_kw × dt × mask[t]` (lb = ub) and skips the device's daily-total
+  rows, SOC tracking, bonus block and consolidation. The battery and every other device are
+  planned around it. Live control: `LoadControlManager._always_run_now` → `controller.apply(
+  fixed_on=…)` follows the grid directly, with no debounce, and **keeps ticking through a
+  stale or missing plan**. That matters because an LP fallback (greedy) plans every
+  deferrable at 0, which would leave the pump off. Force On/Off and the SOC cutoff still
+  win. Status: `note` = `always_run_on`/`always_run_off`, `greedy_blocked` = `always_run`.
+  **Always with no painted schedule = optimise behaviour** (the card warns), not 24/7 and
+  not never. Not offered for modulating devices (an EV charger's setpoint is about how much
+  power, not a timer).
+- `number.*_daily_run_hours` — 0 = off (kWh history as before). Otherwise
+  `plan_calculator._get_deferrable_data` replaces the 14-day kWh average with
+  `hours × max_kw`; the LP's per-slot cap is `max_kw × dt`, so it plans exactly that many
+  full-power hours in the cheapest allowed slots. Today's progress is the **control
+  entity's real on-time** (`coordinator._apply_run_hours` / `_runtime_today_hours`, recorder
+  state history; a climate entity counts any non-off state), fed in as
+  `consumed_today_kwh = runtime × max_kw`, so a pump drawing below its rated kW still gets
+  the full hours. No control entity → energy-based progress. Daily Target % scales it;
+  Today Boost (kWh) beats it and switches progress back to energy. Ignored in Always mode.
+- **Attribute gotcha:** both entities publish `run_mode_sensor_id`, deliberately *not*
+  `deferrable_sensor_id`. Several card finders (boost-tuning card, `resolveBoostEidFor`,
+  the Power Flow popup) treat "a number.* with deferrable_sensor_id and no role marker" as
+  Today Boost.
+
 ---
 
 ## 9. Today Boost
@@ -4343,6 +4375,8 @@ custom_components/grid_lens/
 │                            set/clear daily_target — §9b
 ├── schedule_grid.py         7x48 grid helpers (slot_allowed, week_from_hours)
 ├── deferrable_schedules.py  schedule Store
+├── run_mode.py              run mode / daily run-hours pure logic (§8)
+├── run_mode_store.py        its Store (select/number entities write, coordinator/control read)
 ├── deferrable_overrides.py  boost Store
 ├── charge_target.py         ad-hoc charge-target pure maths (slot rounding, reach/expiry) — §9a
 ├── charge_target_store.py   ad-hoc charge-target Store — §9a

@@ -29,6 +29,7 @@ from .const import (
 )
 from .entity_lookup import async_get_energy_dashboard_names, resolve_device_name
 from .reoptimize import request_reoptimize
+from . import run_mode as rm
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -161,6 +162,18 @@ async def async_setup_entry(
             name = _load_name(i, sensor_id)
             entities.append(
                 GridLensDeferrableTargetPercentNumber(entry, daily_target_store, sensor_id, name)
+            )
+
+    # Daily run-hours target (run_mode.py) per non-modulating deferrable device — same
+    # device set as select.py's Run Mode. 0 = use the kWh history as before.
+    run_store = hass.data.get(DOMAIN, {}).get(f"{entry.entry_id}_run_modes")
+    if sensors and run_store is not None:
+        setpoints_cfg = entry.data.get(CONF_DEFERRABLE_LOAD_SETPOINT, []) or []
+        for i, sensor_id in enumerate(sensors):
+            if not sensor_id or (i < len(setpoints_cfg) and setpoints_cfg[i]):
+                continue
+            entities.append(
+                GridLensDailyRunHoursNumber(entry, run_store, sensor_id, _load_name(i, sensor_id))
             )
 
     # One ad-hoc charge-target percent per SOC-tracked deferrable device (paired with a
@@ -439,6 +452,62 @@ class GridLensDeferrableOverrideNumber(NumberEntity):
         if self._store is not None:
             await self._store.async_set(self._sensor_id, value)
         self._attr_native_value = value if value > 0 else 0.0
+        self.async_write_ha_state()
+
+
+class GridLensDailyRunHoursNumber(NumberEntity):
+    """Run this device for N hours a day (run_mode.py) — replaces the 14-day kWh average
+    as its daily baseline with N × max kW, and counts today's progress from the control
+    entity's real on-time. 0 = off (kWh history as before). Ignored while the device's
+    Run Mode is "Always run in schedule". Store-backed, same as the Run Mode select."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:timer-outline"
+    _attr_native_min_value = 0.0
+    _attr_native_max_value = rm.MAX_HOURS
+    _attr_native_step = 0.5
+    _attr_native_unit_of_measurement = "h"
+    _attr_mode = NumberMode.BOX
+
+    def __init__(self, entry: ConfigEntry, store, sensor_id: str, name: str) -> None:
+        self._store = store
+        self._entry_id = entry.entry_id
+        self._sensor_id = sensor_id
+        self._attr_name = f"{name} Daily Run Hours"
+        self._attr_unique_id = f"{entry.entry_id}_daily_run_hours_{sensor_id}"
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, entry.entry_id)},
+            "name": "Grid Lens",
+            "manufacturer": "Grid Lens",
+        }
+        self._attr_native_value = 0.0
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        from homeassistant.helpers.dispatcher import async_dispatcher_connect
+        from .run_mode_store import update_signal
+
+        self._attr_native_value = await self._store.async_get_hours(self._sensor_id)
+
+        async def _on_update(sensor_id: str) -> None:
+            if sensor_id == self._sensor_id:
+                self._attr_native_value = self._store.cached_hours(sensor_id)
+                self.async_write_ha_state()
+
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, update_signal(self._entry_id), _on_update)
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        # Deliberately NOT deferrable_sensor_id — see GridLensRunModeSelect: the Today
+        # Boost finders (boost-tuning card, resolveBoostEidFor, the Power Flow popup) treat
+        # any number.* carrying it without a role marker as a boost.
+        return {"run_mode_sensor_id": self._sensor_id, "run_hours_role": "number"}
+
+    async def async_set_native_value(self, value: float) -> None:
+        await self._store.async_set(self._sensor_id, hours=value)
+        self._attr_native_value = self._store.cached_hours(self._sensor_id)
         self.async_write_ha_state()
 
 

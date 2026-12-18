@@ -572,6 +572,8 @@ def consolidate_deferrable_schedule(
     T = len(schedule)
     day_groups = _day_groups(T, slots_per_day, slot_day_index)
     for i, dev in enumerate(deferrable_loads):
+        if dev.get('fixed'):
+            continue  # a must-run schedule is not the LP's to rearrange
         mask = dev.get('hour_mask')
         cap_kwh = dev['max_kw'] * dt
         dev_floor = floor_slot.get(i) if floor_slot else None
@@ -716,6 +718,11 @@ class BatteryOptimizer:
           0.5 from a half-hour weekly schedule consumed at hourly resolution;
                        that LP hour, 0 = unavailable).  Missing/None = always
                        available.  Built by the caller from local hour-of-day.
+          'fixed': bool, optional — "Always run in schedule" (run_mode.py): hour_mask
+          is a must-run grid, so def_i[t] is pinned to max_kw × dt × mask[t] (lb = ub)
+          and daily_kwh, the daily-total rows, SOC tracking, the bonus block and the
+          consolidation post-pass are all skipped for it. Needs a hour_mask — the
+          caller only sets this when a schedule is painted.
           'soc_capacity_kwh': float, optional — the device's own battery capacity
           (kWh). Presence (>0) together with 'soc_initial_percent' switches this
           device to day-0 SOC tracking instead of the flat daily-total constraint
@@ -1262,7 +1269,7 @@ class BatteryOptimizer:
         for i, dev in enumerate(deferrable_loads):
             capacity = float(dev.get('soc_capacity_kwh') or 0.0)
             initial_percent = dev.get('soc_initial_percent')
-            if capacity <= 0.0 or initial_percent is None:
+            if capacity <= 0.0 or initial_percent is None or dev.get('fixed'):
                 continue
             max_percent = float(dev.get('soc_max_percent', 100.0) or 100.0)
             eta_ev = float(dev.get('soc_charge_efficiency_percent', 90.0) or 90.0) / 100.0
@@ -1307,7 +1314,8 @@ class BatteryOptimizer:
         bonus_idx: dict[int, int] = {}       # device index -> bonus block start
         bonus_slots: dict[int, int] = {}     # device index -> slots the bonus may use
         for i, dev in enumerate(deferrable_loads):
-            if float(dev.get('bonus_value') or 0.0) <= 0.0 or float(dev.get('max_kw') or 0.0) <= 0.0:
+            if (float(dev.get('bonus_value') or 0.0) <= 0.0
+                    or float(dev.get('max_kw') or 0.0) <= 0.0 or dev.get('fixed')):
                 continue
             bonus_idx[i] = n
             n += T
@@ -1606,6 +1614,13 @@ class BatteryOptimizer:
                     ub[(5+i)*T+t] = dev['max_kw'] * dt * float(mask[t])
             else:
                 ub[(5+i)*T:(5+i)*T+T] = dev['max_kw'] * dt
+            if dev.get('fixed'):
+                # "Always run in schedule" (run_mode.py): the mask is a must-run grid,
+                # not an allowance — draw is pinned to exactly the cap in every slot
+                # (full power where painted, 0 where not). No daily-total row (skipped
+                # below): the painted grid IS the day's energy, so the LP only plans
+                # the battery and every other device around it.
+                lb[(5+i)*T:(5+i)*T+T] = ub[(5+i)*T:(5+i)*T+T]
         for i, idx in bonus_idx.items():
             # Same per-slot availability as def_i, zero outside the bonus window. The
             # shared def_i + bon_i ≤ max_kw·dt·mask row (A_ub, below) keeps the two from
@@ -1665,8 +1680,10 @@ class BatteryOptimizer:
             1 for i in ev_soc_idx for key, day_slots in day_groups
             if day_slots and day_slots[0] < track_slots[i] and key not in truncated_days
         )
+        # Fixed ("always run in schedule") devices have no daily-total rows at all.
+        n_fixed = sum(1 for dev in deferrable_loads if dev.get('fixed'))
         n_eq = (
-            2*T + N * n_full_days
+            2*T + (N - n_fixed) * n_full_days
             - displaced_full_day_rows
             + sum(track_slots.values())
             + cap_link_rows
@@ -1732,6 +1749,8 @@ class BatteryOptimizer:
         eq_row = 2 * T
         today_day_key = day_groups[0][0] if day_groups else None
         for i, dev in enumerate(deferrable_loads):
+            if dev.get('fixed'):
+                continue  # pinned by its bounds — see the lb/ub loop above
             mask = dev.get('hour_mask')
             for day_key, slots in day_groups:
                 # SOC-tracked devices (ev_soc_idx) have every day-chunk their tracked

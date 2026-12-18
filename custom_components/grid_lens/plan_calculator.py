@@ -3361,6 +3361,23 @@ class PlanCalculator:
                     sensor_id, covered_days, days, sensor_total, covered_days, days,
                 )
             daily_kwh = max(0.0, sensor_total - greedy_kwh) / covered_days
+            # Run mode / daily run-hours target (run_mode.py). An hours target replaces
+            # the kWh history as the baseline — hours × max_kw, which the LP (capped at
+            # max_kw × dt per slot) plans as exactly that many full-power hours. Both the
+            # live plan and plan comparison read this dict, so they agree. "Always run
+            # in schedule" ignores daily_kwh entirely (the painted grid is the energy —
+            # see the 'fixed' key where each caller builds its hour_mask).
+            from . import run_mode as _rm
+            run_store = self.hass.data.get(DOMAIN, {}).get(f"{self.entry.entry_id}_run_modes")
+            run_mode = run_store.cached_mode(sensor_id) if run_store else _rm.DEFAULT_MODE
+            run_hours = run_store.cached_hours(sensor_id) if run_store else 0.0
+            if run_mode != _rm.MODE_ALWAYS and run_hours > 0:
+                _LOGGER.info(
+                    "Deferrable %s: daily run-hours target %.1f h -> %.2f kWh/day "
+                    "(history said %.2f)", sensor_id, run_hours,
+                    _rm.hours_target_kwh(run_hours, max_kw), daily_kwh,
+                )
+                daily_kwh = _rm.hours_target_kwh(run_hours, max_kw)
             if week is not None:
                 from .schedule_grid import max_daily_hours
                 window_capacity = max_daily_hours(week) * max_kw
@@ -3381,6 +3398,9 @@ class PlanCalculator:
                 'max_kw': max_kw,
                 'min_kw': self._deferrable_min_kw(i),
                 'week': week,
+                'run_mode': run_mode,
+                'run_hours': run_hours if run_mode != _rm.MODE_ALWAYS else 0.0,
+                'control_entity': sw,
                 # Static config only — see soc_initial_percent's docstring in
                 # battery_optimizer.optimize_hourly_schedule for why a live reading is
                 # never added here (this class's own LP use has no "now").
@@ -4436,6 +4456,9 @@ class PlanCalculator:
                 [hour_fraction(week, local_dows[t], local_hods[t]) for t in range(T)]
                 if week is not None else None
             )
+            # "Always run in schedule": the painted grid is must-run, so no alternative
+            # plan may shift it — it costs whatever those fixed hours cost on that plan.
+            lp_dev['fixed'] = dev.get('run_mode') == 'always' and week is not None
             lp_deferrable_loads.append(lp_dev)
 
         # Run LP optimiser in a thread pool so the event loop stays responsive.

@@ -411,6 +411,7 @@ class DeferrableLoadController:
         device_w: float = 0.0,
         discharge_w: float = 0.0,
         battery_needs_priority: bool = False,
+        fixed_on: Optional[bool] = None,
     ) -> None:
         """Reconcile the switch toward the plan (plus Greedy Consumption, if enabled)
         for this tick.
@@ -428,6 +429,14 @@ class DeferrableLoadController:
         and forces an immediate, debounce-free off — same urgency as an override, because
         the whole point is to stop drawing current *now*, not after up to ``min_off``
         seconds of hold.
+
+        ``fixed_on`` (``LoadControlManager._always_run_now``): not None when the device's
+        Run Mode is "Always run in schedule" (run_mode.py) and a schedule is painted —
+        True inside a painted half-hour, False outside. It replaces the plan AND greedy
+        outright (a timer, not an optimisation), and skips debounce: it only flips at
+        half-hour boundaries the user painted, so there's no chatter to protect against,
+        and holding a pool pump on for 15 min past its painted end would be a bug.
+        Checked after the override and SOC cutoff, which still win.
         """
         if self._override is not None:
             self._note = f"override_{'on' if self._override else 'off'}"
@@ -451,6 +460,25 @@ class DeferrableLoadController:
             self._greedy_blocked = "soc_cutoff"
             if self._commanded is not False:
                 await self._command(False, now)
+            return
+
+        if fixed_on is not None:
+            self._greedy_reason = None
+            self._greedy_blocked = "always_run"
+            state = "on" if fixed_on else "off"
+            if self._commanded is None or fixed_on != self._commanded:
+                if await self._command(fixed_on, now):
+                    self._note = f"always_run_{state}"
+                return
+            actual = self._actual_state()
+            if actual is not None and actual != self._commanded:
+                _LOGGER.warning(
+                    "Deferrable load %s drifted from its always-run schedule "
+                    "(hardware=%s, scheduled=%s) — re-issuing",
+                    self.name, "on" if actual else "off", state,
+                )
+                await self._command(fixed_on, now, reset_timer=False)
+            self._note = f"always_run_{state}"
             return
 
         greedy_on = self._greedy_wants_on(

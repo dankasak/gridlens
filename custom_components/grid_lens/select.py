@@ -42,12 +42,14 @@ from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.util import dt as dt_util
 
 from . import charge_timing_preference as ctp
+from . import run_mode as rm
 from .const import (
     DOMAIN,
     CONF_DEFERRABLE_LOAD_SENSORS,
     CONF_DEFERRABLE_LOAD_SWITCHES,
     CONF_DEFERRABLE_LOAD_SOC_SENSORS,
     CONF_DEFERRABLE_LOAD_SOC_CAPACITY_KWH,
+    CONF_DEFERRABLE_LOAD_SETPOINT,
 )
 from .entity_lookup import async_get_energy_dashboard_names, resolve_device_name
 
@@ -121,6 +123,23 @@ async def async_setup_entry(
             entities.append(
                 GridLensChargeTimingPreferenceSelect(entry, timing_store, sensors[i], name)
             )
+
+    # Run mode (Optimise / Always run in schedule) per on/off or forecast-only
+    # deferrable device — not modulating ones (an EV charger's setpoint is driven by
+    # how much power it may draw; "always on in these hours" isn't what it needs).
+    run_store = hass.data.get(DOMAIN, {}).get(f"{entry.entry_id}_run_modes")
+    if sensors and run_store is not None:
+        dashboard_names = await async_get_energy_dashboard_names(hass)
+        switches_cfg = entry.data.get(CONF_DEFERRABLE_LOAD_SWITCHES, []) or []
+        setpoints = entry.data.get(CONF_DEFERRABLE_LOAD_SETPOINT, []) or []
+        for i, sensor_id in enumerate(sensors):
+            if not sensor_id or (i < len(setpoints) and setpoints[i]):
+                continue
+            sw = switches_cfg[i] if i < len(switches_cfg) else ""
+            name = resolve_device_name(
+                hass, sw or None, sensor_id, dashboard_names=dashboard_names
+            )
+            entities.append(GridLensRunModeSelect(entry, run_store, sensor_id, name))
 
     if entities:
         async_add_entities(entities)
@@ -326,6 +345,60 @@ class GridLensChargeTimingPreferenceSelect(SelectEntity):
         if self._store is not None:
             await self._store.async_set(self._sensor_id, preference)
         self._attr_current_option = ctp.LABELS[preference]
+        self.async_write_ha_state()
+
+
+class GridLensRunModeSelect(SelectEntity):
+    """Optimise within schedule / Always run in schedule for one deferrable load — see
+    run_mode.py. "Always" turns the painted weekly schedule from *allowed* hours into
+    *must-run* hours (pool pump on a fixed timer): the LP plans around it as a fixed
+    load and live control follows the grid directly. Store-backed (RunModeStore), not
+    RestoreEntity — the store is what the coordinator and the control tick read."""
+
+    _attr_has_entity_name = True
+    _attr_icon = "mdi:timer-cog-outline"
+    _attr_options = [rm.LABELS[m] for m in rm.MODES]
+
+    def __init__(self, entry: ConfigEntry, store, sensor_id: str, name: str) -> None:
+        self._store = store
+        self._entry_id = entry.entry_id
+        self._sensor_id = sensor_id
+        self._attr_name = f"{name} Run Mode"
+        self._attr_unique_id = f"{entry.entry_id}_run_mode_{sensor_id}"
+        self._attr_device_info = {
+            "identifiers": {(DOMAIN, entry.entry_id)},
+            "name": "Grid Lens",
+            "manufacturer": "Grid Lens",
+        }
+        self._attr_current_option = rm.LABELS[rm.DEFAULT_MODE]
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        from .run_mode_store import update_signal
+
+        self._attr_current_option = rm.LABELS[await self._store.async_get_mode(self._sensor_id)]
+
+        async def _on_update(sensor_id: str) -> None:
+            if sensor_id == self._sensor_id:
+                self._attr_current_option = rm.LABELS[self._store.cached_mode(sensor_id)]
+                self.async_write_ha_state()
+
+        self.async_on_remove(
+            async_dispatcher_connect(self.hass, update_signal(self._entry_id), _on_update)
+        )
+
+    @property
+    def extra_state_attributes(self) -> dict:
+        # Deliberately NOT deferrable_sensor_id: several cards find Today Boost etc. as
+        # "the entity carrying deferrable_sensor_id with none of the other role markers",
+        # so a new entity publishing it would be silently mistaken for one of them.
+        return {"run_mode_sensor_id": self._sensor_id, "run_mode_role": "select",
+                "run_mode": self._store.cached_mode(self._sensor_id)}
+
+    async def async_select_option(self, option: str) -> None:
+        mode = rm.VALUES_BY_LABEL.get(option, rm.DEFAULT_MODE)
+        await self._store.async_set(self._sensor_id, mode=mode)
+        self._attr_current_option = rm.LABELS[mode]
         self.async_write_ha_state()
 
 

@@ -102,6 +102,7 @@ def _install_stubs() -> None:
     _load(os.path.join(_COMPONENT, "const.py"), "gl.const", package="gl")
     _load(os.path.join(_COMPONENT, "charge_timing_preference.py"),
           "gl.charge_timing_preference", package="gl")
+    _load(os.path.join(_COMPONENT, "run_mode.py"), "gl.run_mode", package="gl")
     el = types.ModuleType("gl.entity_lookup")
     el.async_get_energy_dashboard_names = None
     el.resolve_device_name = None
