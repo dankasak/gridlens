@@ -31,6 +31,11 @@ from ..inverters.base import BatteryAction, InverterController
 
 _LOGGER = logging.getLogger(__name__)
 
+# How long the best-effort hardware-floor push waits quietly for a not-yet-ready driver
+# before saying so. A bridge publishing its entities a minute after HA starts is normal;
+# still nothing after this long means the floor really isn't on the hardware.
+_FLOOR_NOT_READY_WARN_S = 600
+
 
 class ReserveTrust(str, Enum):
     """How much to trust a backup-reserve reading."""
@@ -74,6 +79,8 @@ class BatteryController:
         self._lock = asyncio.Lock()
         self._cancel_expiry: Optional[callback] = None
         self._hardware_floor_set = False
+        self._floor_wait_since: Optional[datetime] = None
+        self._floor_wait_warned = False
 
         # Status (read by sensors / diagnostics)
         self.current_action: BatteryAction = BatteryAction.SELF_USE
@@ -240,6 +247,15 @@ class BatteryController:
         except NotImplementedError:
             pass
 
+    def driver_ready(self) -> bool:
+        """Is the driver's control surface reachable right now? See
+        ``InverterController.is_ready`` — False means "not up yet", not "failed"."""
+        try:
+            return bool(self.driver.is_ready())
+        except Exception as err:  # noqa: BLE001 — a bad read must not block control
+            _LOGGER.debug("%s readiness check failed: %s", self.driver.brand, err)
+            return True
+
     async def async_push_safety_floor(self) -> bool:
         """Best-effort, idempotent hardware-floor push — safe to call before any
         discharge command has ever been issued (HA startup) or repeatedly on a
@@ -250,6 +266,26 @@ class BatteryController:
         (now, or already was) set."""
         if self._hardware_floor_set or not self.cfg.push_hardware_floor:
             return self._hardware_floor_set
+        if not self.driver_ready():
+            # Normal right after an HA restart — the inverter's transport comes up after
+            # this integration does (sigenergy2mqtt: ~45-60 s). Attempting the write now
+            # only produced an ERROR per retry on every restart; wait it out quietly and
+            # let the periodic retry land it, but say so if it never comes up.
+            now = dt_util.utcnow()
+            if self._floor_wait_since is None:
+                self._floor_wait_since = now
+            waited = (now - self._floor_wait_since).total_seconds()
+            if waited >= _FLOOR_NOT_READY_WARN_S and not self._floor_wait_warned:
+                self._floor_wait_warned = True
+                _LOGGER.warning(
+                    "%s control surface still unavailable after %.0f min — hardware "
+                    "discharge floor not yet pushed (will keep retrying)",
+                    self.driver.brand, waited / 60,
+                )
+            else:
+                _LOGGER.debug("Hardware floor push deferred: %s driver not ready", self.driver.brand)
+            return False
+        self._floor_wait_since = None
         try:
             await self._ensure_hardware_floor()
         except Exception as err:  # noqa: BLE001 — best-effort outside an active command

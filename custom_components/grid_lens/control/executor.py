@@ -45,6 +45,16 @@ _LOGGER = logging.getLogger(__name__)
 # verification this counts failures of.
 _APPLY_FAILURE_NOTIFY_THRESHOLD = 2
 _APPLY_FAILURE_NOTIFICATION_ID = "grid_lens_battery_control_apply_failure"
+# How long a tick waits out a driver whose transport isn't up yet (driver.is_ready()
+# False) before falling through to the normal apply → failure → alert path. Covers the
+# post-restart window where the sigenergy2mqtt bridge publishes its entities ~45-60 s
+# after HA starts (2026-12-18: first tick at +53 s hit "entity unavailable" and logged a
+# bogus "Battery command failed to apply"). Bounded so a bridge that has genuinely died
+# still raises the 2026-10-02 "not responding" alert rather than waiting forever.
+_NOT_READY_GRACE = timedelta(minutes=10)
+# Re-check cadence while waiting, so control resumes within seconds of the transport
+# appearing rather than at the next 5-minute boundary.
+_NOT_READY_RECHECK_S = 15
 
 
 @dataclass
@@ -169,6 +179,8 @@ class ScheduleExecutor:
         self._plan_updated_at: Optional[datetime] = None
         self._cancel_timer: Optional[Callable] = None
         self._status = _ExecStatus()
+        self._not_ready_since: Optional[datetime] = None
+        self._cancel_recheck: Optional[Callable] = None
         # Manual forced-action override (ControlManager.override_force) — when set,
         # _tick() commands this (action, power_w) pair every tick INSTEAD of consulting
         # the plan, until ControlManager clears it (user cancelled, or the override's own
@@ -225,6 +237,7 @@ class ScheduleExecutor:
         if self._cancel_timer is not None:
             self._cancel_timer()
             self._cancel_timer = None
+        self._cancel_pending_recheck()
         self._status.enabled = False
         self._status.note = "stopped"
         if self._status.consecutive_apply_failures >= _APPLY_FAILURE_NOTIFY_THRESHOLD:
@@ -243,6 +256,22 @@ class ScheduleExecutor:
         now = now or dt_util.now()
         self._status.last_tick = now
         try:
+            if not self.bc.driver_ready():
+                if self._not_ready_since is None:
+                    self._not_ready_since = now
+                if now - self._not_ready_since < _NOT_READY_GRACE:
+                    # Shown as "Waiting for inverter" — a non-OK state, not a success.
+                    self._status.note = "waiting_for_inverter"
+                    _LOGGER.info(
+                        "Inverter control surface not available yet — retrying in %ds",
+                        _NOT_READY_RECHECK_S,
+                    )
+                    self._schedule_recheck()
+                    return
+                # Grace exhausted: fall through so the write fails, counts and alerts.
+            else:
+                self._not_ready_since = None
+
             if self._forced_override is not None:
                 # A manual override wins outright — the plan isn't even consulted (same
                 # precedence FEATURES.md documents for the per-device Force On/Off/Auto
@@ -304,6 +333,24 @@ class ScheduleExecutor:
         except Exception as err:  # noqa: BLE001 — a bad tick must not kill the timer
             _LOGGER.error("ScheduleExecutor tick failed: %s", err)
             self._status.note = f"tick_error:{err}"
+
+    def _schedule_recheck(self) -> None:
+        # Imported here, not at module scope: only the not-ready path needs it.
+        from homeassistant.helpers.event import async_call_later
+
+        self._cancel_pending_recheck()
+
+        async def _recheck(_now) -> None:
+            self._cancel_recheck = None
+            if self._status.enabled:
+                await self._tick()
+
+        self._cancel_recheck = async_call_later(self.hass, _NOT_READY_RECHECK_S, _recheck)
+
+    def _cancel_pending_recheck(self) -> None:
+        if self._cancel_recheck is not None:
+            self._cancel_recheck()
+            self._cancel_recheck = None
 
     async def _record_apply_failure(
         self, action: BatteryAction, power_w: float, *, forced: bool

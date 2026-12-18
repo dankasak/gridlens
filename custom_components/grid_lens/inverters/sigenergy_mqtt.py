@@ -58,9 +58,18 @@ _DEFAULT_DISCHARGE_CAP_KW = 14.4
 # reflected in HA state — but a mismatch that survives these retries is real.
 _VERIFY_RETRIES = 3
 _VERIFY_DELAY_S = 1.0
-# Enabling Remote EMS takes ~7-9 s to read back on the bridge (the mode select only
-# appears once it's on) — far longer than a number/select write. Observed 2026-10-16.
+# Toggling Remote EMS takes ~7-11 s to read back on the bridge, in EITHER direction —
+# far longer than a number/select write. Enable observed 2026-10-16; disable observed
+# 2026-12-18 at ~11 s on three successive deadman handbacks, each of which falsely
+# logged "did not take effect" when it only waited the 3 s number/select budget.
 _ENABLE_VERIFY_RETRIES = 20
+# Entities the bridge only publishes while Remote EMS is on: they go unavailable the
+# moment it's disabled and reappear some seconds AFTER the enable reads back. Observed
+# 2026-12-18: mode select ~1 s after; charge limit at once, discharge limit 11 s after
+# (05:09:19 → 05:09:30 UTC). Writing any of them before then was refused as "entity
+# unavailable" and counted as a failed command.
+_EMS_GATED_KEYS = ("mode", "charge_limit", "discharge_limit")
+_GATED_APPEAR_RETRIES = 20
 
 # Expected mode string per abstract action, for verify_mode(). DISCHARGE isn't listed —
 # it depends on ``discharge_mode_pv_first`` (instance config), so it's resolved from
@@ -130,6 +139,16 @@ class SigenergyMqttController(InverterController):
 
     async def disconnect(self) -> None:
         return  # entity proxy holds no connection
+
+    def is_ready(self) -> bool:
+        # The bridge publishes its entities ~45-60 s after HA starts (they sit
+        # unavailable/unknown until then — observed 2026-12-18 on every restart). Not
+        # "mode": that select only exists while Remote EMS is on, so it's legitimately
+        # absent whenever native EMS has control.
+        return all(
+            self._state(self._e[key]) is not None
+            for key in ("enable", "soc", "discharge_floor")
+        )
 
     async def get_status(self) -> InverterState:
         soc = self._float(self._e["soc"])
@@ -300,6 +319,13 @@ class SigenergyMqttController(InverterController):
         if await self._call(
             "switch", "turn_on", self._e["enable"], {}, retries=_ENABLE_VERIFY_RETRIES
         ):
+            # Give the EMS-gated entities a moment to appear so the caller's very next
+            # _set_mode()/_reset_rate_limits() isn't refused. Not fatal if they don't:
+            # those writes report it themselves.
+            for _ in range(_GATED_APPEAR_RETRIES):
+                if all(self._state(self._e[k]) is not None for k in _EMS_GATED_KEYS):
+                    break
+                await asyncio.sleep(_VERIFY_DELAY_S)
             return True
         # The enable didn't read back, but it may still land late — and an enable that
         # lands after we've given up resumes whatever mode the plant last remembered,
@@ -320,8 +346,9 @@ class SigenergyMqttController(InverterController):
         )
 
     async def _switch(self, entity_id: str, *, turn_on: bool) -> bool:
+        retries = _ENABLE_VERIFY_RETRIES if entity_id == self._e["enable"] else _VERIFY_RETRIES
         return await self._call(
-            "switch", "turn_on" if turn_on else "turn_off", entity_id, {}
+            "switch", "turn_on" if turn_on else "turn_off", entity_id, {}, retries=retries
         )
 
     async def _call(

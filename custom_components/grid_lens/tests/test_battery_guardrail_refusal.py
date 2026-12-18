@@ -98,6 +98,9 @@ class FakeDriver:
     async def set_backup_reserve(self, pct):
         return True
 
+    def is_ready(self):  # sync probe — must not fall through to the async no-op below
+        return True
+
     def __getattr__(self, name):  # anything else the controller probes: benign no-op
         async def _noop(*a, **k):
             return True

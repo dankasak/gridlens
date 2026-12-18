@@ -89,6 +89,17 @@ class InverterController(ABC):
     async def disconnect(self) -> None:
         """Release the transport (no-op for stateless drivers)."""
 
+    def is_ready(self) -> bool:
+        """Is the control surface reachable *right now*? Cheap, side-effect free.
+
+        Lets callers tell "the transport hasn't come up yet" (normal for a minute or so
+        after an HA restart, when a bridge add-on publishes its entities after HA's own
+        integrations load) apart from a genuine write failure — so a startup race is
+        waited out instead of logged as an ERROR. Default True: a driver that can't
+        tell must not be held back by this check.
+        """
+        return True
+
     @abstractmethod
     async def get_status(self) -> InverterState:
         """Read a canonical snapshot. Read-only; must not change device state."""

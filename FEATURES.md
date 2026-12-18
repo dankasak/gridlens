@@ -1254,6 +1254,20 @@ right):
   was counted as a failure every tick and raised the alert, and the owner power-cycled a
   healthy inverter. The flag that tells the two apart is `BatteryController.last_call_refused`,
   which every command resets. Test: `tests/test_battery_guardrail_refusal.py`.
+- **`note: waiting_for_inverter` = the driver's transport isn't up yet, not a failure**
+  (2026-12-18). Drivers expose `InverterController.is_ready()` (default True; Sigenergy is
+  ready once the bridge publishes Remote EMS enable + SOC + discharge cut-off). After an HA
+  restart the sigenergy2mqtt bridge publishes its entities ~45–60 s *after* Grid Lens loads,
+  so the executor skips ticks while not ready, re-checking every 15 s. After a **10-min
+  grace** it goes back to the normal apply → failure → "not responding" path, so a bridge
+  that has genuinely died still alerts (~15 min instead of ~10). The hardware-floor push
+  also skips quietly while not ready and WARNs once after 10 min. Sigenergy Remote EMS
+  reads back in ~7–11 s **in both directions**, so the shutdown deadman's turn-off now gets
+  the same 20 s window as enable (it used to log a false "did not take effect" on every
+  restart). The **mode select and charge/discharge rate limits only exist while Remote EMS
+  is on** (they go unavailable the moment it's disabled), and they reappear up to ~11 s after
+  the enable reads back. `_enable_ems` waits up to 20 s for all three before the mode and
+  rate-limit writes. Tests: `test_charge_source_split.py`, `test_hardware_floor.py`.
 
 ---
 

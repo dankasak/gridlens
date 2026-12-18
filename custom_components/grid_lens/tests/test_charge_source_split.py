@@ -147,6 +147,10 @@ class FakeBatteryController:
 
     def __init__(self) -> None:
         self.calls: list[tuple] = []
+        self.ready = True
+
+    def driver_ready(self) -> bool:
+        return self.ready
 
     async def force_charge(self, power_w, duration=None):
         self.calls.append(("force_charge", power_w, duration))
@@ -278,8 +282,11 @@ class _FakeSigenHass:
     remembers its last mode across an off/on cycle. ``drop_enable`` makes turn_on not
     read back (the slow-bridge case)."""
 
-    def __init__(self, e, *, ems_on, mode, drop_enable=False):
+    def __init__(self, e, *, ems_on, mode, drop_enable=False, gated_lag_reads=0):
         self.e, self.ems_on, self.mode, self.drop_enable = e, ems_on, mode, drop_enable
+        # Reads of the discharge limit that still return "not published" after Remote
+        # EMS turns on — the bridge publishes it ~11 s after the enable (2026-12-18).
+        self.gated_lag_reads = gated_lag_reads
         self.log = []
         self.numbers = {e["charge_limit"]: 4.6, e["discharge_limit"]: 14.4}
         hass = self
@@ -290,6 +297,11 @@ class _FakeSigenHass:
                     return _FakeState("on" if hass.ems_on else "off", None)
                 if eid == e["mode"]:
                     return _FakeState(hass.mode, None) if hass.ems_on else None
+                if eid in (e["charge_limit"], e["discharge_limit"]) and not hass.ems_on:
+                    return None  # EMS-gated: only published while Remote EMS is on
+                if eid == e["discharge_limit"] and hass.gated_lag_reads > 0:
+                    hass.gated_lag_reads -= 1
+                    return None
                 if eid in hass.numbers:
                     st = _FakeState(hass.numbers[eid], "kW")
                     st.attributes["max"] = 100.0
@@ -697,6 +709,79 @@ def test_terminal_soc_value_ignores_negative_rates():
     """Negative export rates (curtailment) are floored at 0 before averaging."""
     v = AdvisoryPlanner._terminal_soc_value(_Bundle([-0.1, 0.2, 0.2]))
     assert abs(v - (0.0 + 0.2 + 0.2) / 3) < 1e-12
+
+
+def test_executor_waits_quietly_for_unready_inverter():
+    """Regression for 2026-12-18: the first tick after a restart landed before the
+    sigenergy2mqtt bridge published its entities and logged a bogus apply failure. A
+    not-ready driver inside the grace window is waited out: no command, no failure."""
+    ex, bc = _make_executor()
+    bc.ready = False
+    ex.set_plan([DispatchInterval(start=_FIXED_NOW, action=BatteryAction.SELF_USE)],
+                updated_at=_FIXED_NOW)
+    _tick(ex, _FIXED_NOW + timedelta(seconds=1))
+    assert bc.calls == [], bc.calls
+    assert ex._status.note == "waiting_for_inverter", ex._status.note
+    assert ex._status.consecutive_apply_failures == 0
+    bc.ready = True
+    _tick(ex, _FIXED_NOW + timedelta(seconds=20))
+    assert bc.names() == ["set_self_consumption_mode"], bc.calls
+
+
+def test_executor_unready_past_grace_still_fails_loudly():
+    """The grace is bounded: a bridge that never comes back must still reach the
+    normal apply -> failure -> alert path (the 2026-10-02 lesson)."""
+    ex, bc = _make_executor()
+    bc.ready = False
+
+    async def _fail():
+        bc.calls.append(("set_self_consumption_mode",))
+        return False
+
+    bc.set_self_consumption_mode = _fail
+    ex.set_plan([DispatchInterval(start=_FIXED_NOW, action=BatteryAction.SELF_USE)],
+                updated_at=_FIXED_NOW)
+    _tick(ex, _FIXED_NOW)
+    assert bc.calls == []
+    _tick(ex, _FIXED_NOW + EXECUTOR._NOT_READY_GRACE + timedelta(seconds=1))
+    assert bc.names() == ["set_self_consumption_mode"], bc.calls
+    assert ex._status.consecutive_apply_failures == 1
+
+
+def test_sigen_is_ready_tracks_bridge_entities():
+    """Ready only once enable/SOC/floor are published; the mode select is NOT required
+    (it only exists while Remote EMS is on)."""
+    _sig, drv, hass = _sigen_driver(ems_on=False, mode="x")
+    assert not drv.is_ready()  # fake publishes no SOC / floor yet
+    hass.numbers[drv._e["discharge_floor"]] = 10.0
+    hass.numbers[drv._e["soc"]] = 55.0
+    assert drv.is_ready()
+
+
+def test_sigen_disable_gets_the_long_readback_window():
+    """Regression for 2026-12-18: the deadman's Remote EMS turn_off reads back ~11 s
+    later, but only 3 s was allowed, so every shutdown logged "did not take effect"."""
+    sig, drv, hass = _sigen_driver(ems_on=True, mode="x")
+    seen = {}
+    orig = drv._call
+
+    async def _spy(domain, service, eid, data, *, retries=sig._VERIFY_RETRIES):
+        seen[(domain, service)] = retries
+        return await orig(domain, service, eid, data, retries=retries)
+
+    drv._call = _spy
+    asyncio.run(drv._switch(drv._e["enable"], turn_on=False))
+    assert seen[("switch", "turn_off")] == sig._ENABLE_VERIFY_RETRIES, seen
+
+
+def test_sigen_enable_waits_for_late_gated_rate_limits():
+    """Regression for 2026-12-18: after enabling Remote EMS the bridge publishes the
+    discharge limit ~11 s later; the immediate rate-limit reset was refused as
+    "entity unavailable" and the self-use command counted as failed."""
+    _sig, drv, hass = _sigen_driver(ems_on=False, mode="x", gated_lag_reads=3)
+    assert asyncio.run(drv.set_self_consumption_mode()), hass.log
+    assert hass.ems_on
+    assert ("number", "set_value", drv._e["discharge_limit"], 14.4) in hass.log, hass.log
 
 
 # --------------------------------------------------------------------------- runner

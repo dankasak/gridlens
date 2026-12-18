@@ -39,6 +39,8 @@ def _install_stubs() -> None:
     util = _mod("homeassistant.util")
     dt = _mod("homeassistant.util.dt")
     dt.now = lambda: None
+    from datetime import datetime, timezone
+    dt.utcnow = lambda: datetime.now(timezone.utc)
     util.dt = dt
     ha.util = util
 
@@ -142,6 +144,19 @@ def test_get_discharge_floor_exception_falls_back_to_push():
     driver = RaisingDriver(current_floor=None)
     ctl = BatteryController(hass=object(), driver=driver, config=GuardrailConfig(min_soc_pct=10.0))
     asyncio.run(ctl.async_push_safety_floor())
+    assert driver.set_calls == [10.0]
+
+
+def test_unready_driver_defers_push_without_writing():
+    """Regression for 2026-12-18: the setup-time push ran before the sigenergy2mqtt
+    bridge published the floor entity and logged an ERROR on every restart. A not-ready
+    driver is skipped quietly; the periodic retry lands it once ready."""
+    ctl, driver = _controller(current_floor=None)
+    driver.is_ready = lambda: False
+    assert asyncio.run(ctl.async_push_safety_floor()) is False
+    assert driver.set_calls == []
+    driver.is_ready = lambda: True
+    assert asyncio.run(ctl.async_push_safety_floor()) is True
     assert driver.set_calls == [10.0]
 
 
