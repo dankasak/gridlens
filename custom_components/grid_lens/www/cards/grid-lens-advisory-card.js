@@ -15,6 +15,8 @@
  *   type: custom:grid-lens-advisory-card
  *   entity: sensor.roof_grid_lens_nsw_planned_dispatch     (required)
  *   control_switch_entity: switch.roof_grid_lens_nsw_battery_control (optional)
+ *   grid_status_entity: sensor.<...>_on_off_grid_status    (optional; auto-discovered,
+ *                                                          `none` hides the off-grid pill)
  *   compact: true                                          (optional)
  *   title: "Optimiser & Plan"                               (optional, compact mode only)
  *   layout_toggles:                                         (optional)
@@ -62,6 +64,11 @@ const OPT_DOT_MIN_MS = 900;
 // after this, something's actually wrong (offline, service failed) and showing the
 // real state again is more honest than a stuck local value.
 const DT_PIN_MAX_AGE_MS = 15000;
+// Off-grid detection (see _resolveGridStatusEntity). Separators vary by integration:
+// "Off Grid (auto)", "off_grid_auto", "off-grid", "offgrid".
+const OFF_GRID_RE = /off[\s_-]?grid/i;
+const ON_GRID_RE = /on[\s_-]?grid/i;
+const GRID_BINARY_RE = /grid_(status|connect)/i;
 // "What's new" ticker (second header row): how long each changelog entry stays up, and
 // how often the list is re-requested from the integration's proxy.
 const CL_ROTATE_MS = 7000;
@@ -548,6 +555,11 @@ class GridLensAdvisoryCard extends HTMLElement {
   _currentRatesHtml() {
     const cur = this._currentSlot();
     if (!cur || (this._summary && this._summary.status !== 'ok')) return '';
+    // Islanded: nothing can be bought or sold, so the off-grid pill (_statusPills) takes
+    // this readout's place rather than sitting beside it — side by side they pushed the
+    // battery pill onto a line of its own (2026-12-16). The rate card is unreachable
+    // until the grid returns, which is fine: no rate applies meanwhile.
+    if (this._offGrid(this._resolveGridStatusEntity()) === true) return '';
     const buy = cur.import_rate != null ? `${fmtC(cur.import_rate)}/kWh` : '–';
     const sell = cur.export_rate != null ? `${fmtC(cur.export_rate)}/kWh` : '–';
     return `<button type="button" class="rates-now" data-rates-toggle
@@ -845,10 +857,68 @@ class GridLensAdvisoryCard extends HTMLElement {
     return { sel, mins, power };
   }
 
+  // Grid connection (2026-12-16) — which entity says whether the site is islanded.
+  // Explicit `grid_status_entity` wins (`none` disables the pill); otherwise scan, same
+  // un-cached-but-memoised pattern as above. Two shapes are recognised, so nothing here
+  // is tied to one inverter brand:
+  //   1. an enum sensor whose `options` contain both an on-grid and an off-grid value
+  //      (Sigenergy: "On Grid" / "Off Grid (auto)" via sigenergy2mqtt, on_grid /
+  //      off_grid_auto via the sigen component) — off-grid when the state matches;
+  //   2. a binary_sensor named *grid_status* / *grid_connect* (Tesla Powerwall's
+  //      "Grid status": on = grid connected) — off-grid when 'off'.
+  // Enum shape wins over the binary shape when both exist.
+  _resolveGridStatusEntity() {
+    const hass = this._hass;
+    if (!hass) return null;
+    const cfg = this._config.grid_status_entity;
+    if (cfg === false || cfg === 'none') return null;
+    if (cfg) return hass.states[cfg] ? cfg : null;
+    if (this._gridEid && hass.states[this._gridEid]) return this._gridEid;
+    let binary = null;
+    for (const eid of Object.keys(hass.states)) {
+      const a = hass.states[eid].attributes || {};
+      if (eid.startsWith('sensor.') && Array.isArray(a.options)
+          && a.options.some((o) => OFF_GRID_RE.test(String(o)))
+          && a.options.some((o) => ON_GRID_RE.test(String(o)))) {
+        this._gridEid = eid;
+        return eid;
+      }
+      if (!binary && eid.startsWith('binary_sensor.') && GRID_BINARY_RE.test(eid)) binary = eid;
+    }
+    this._gridEid = binary;
+    return binary;
+  }
+
+  // true = islanded, false = on grid, null = unknown (no entity, or unavailable).
+  _offGrid(eid) {
+    const st = eid && this._hass ? this._hass.states[eid] : null;
+    if (!st || st.state === 'unavailable' || st.state === 'unknown') return null;
+    if (eid.startsWith('binary_sensor.')) return st.state === 'off';
+    return OFF_GRID_RE.test(st.state);
+  }
+
   _statusPills() {
     const hass = this._hass;
     if (!hass) return [];
     const pills = [];
+
+    // Off-grid first — when it applies it explains every other number on the page (no
+    // imports or exports can happen, whatever the plan says). Shown only when islanded:
+    // an "On grid" pill would be permanent clutter.
+    const gridEid = this._resolveGridStatusEntity();
+    if (this._offGrid(gridEid) === true) {
+      const gs = hass.states[gridEid];
+      pills.push({ cls: 'offgrid', icon: 'mdi:transmission-tower-off',
+        // No "since HH:MM" in the text: last_changed resets on every HA restart, so after
+        // one it would name the restart time, not the outage (seen 2026-12-16).
+        text: 'Off-grid',
+        tip: `The inverter reports no grid connection (${gs.attributes.friendly_name || gridEid}: `
+          + `${gs.state}, seen since ${fmtTime(gs.last_changed)} — or earlier, if Home Assistant `
+          + 'restarted during the outage). The house is running on solar and battery alone. '
+          + 'Planned grid imports and exports cannot happen until the grid returns, and the plan '
+          + 'does not yet account for this. Buy/sell rates return when the grid does.',
+        battToggle: false });
+    }
 
     const ovr = this._resolveBatteryOverrideEntities();
     this._battSel = ovr.sel;
@@ -1703,6 +1773,8 @@ class GridLensAdvisoryCard extends HTMLElement {
         .sp.warn ha-icon { color:var(--buy); }
         .sp.paused { color:var(--gridflow); background:color-mix(in srgb,var(--gridflow) 13%,transparent); }
         .sp.paused ha-icon { color:var(--gridflow); }
+        .sp.offgrid { color:#fff; background:var(--buy); }
+        .sp.offgrid ha-icon { color:#fff; }
         @keyframes sp-breathe { 50% { opacity:.45; } }
 
         /* Battery Control Override popover — same floating shape as .cl-pop (see

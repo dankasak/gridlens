@@ -2031,6 +2031,22 @@ exists elsewhere:
   (`current_action`/`current_power_w`, e.g. "Charge 3.2 kW"), or a warning pill when that
   switch is off ("Battery control off") or `consecutive_apply_failures`/`degraded` is set.
   An install with no battery control just shows no pill.
+- **Off-grid pill** (2026-12-16): solid red "Off-grid", shown only while the site is
+  islanded (no "On grid" pill — it would be permanent clutter). It **replaces the buy/sell
+  readout** rather than sitting beside it (no rate applies while islanded, and side by side
+  they wrapped the battery pill onto its own line). No time in the text: `last_changed`
+  resets on every HA restart, so "since HH:MM" named the restart, not the outage; the
+  tooltip gives it with that caveat.
+  Entity: card option `grid_status_entity` (`none` disables), else auto-discovered by
+  `_resolveGridStatusEntity()`: an enum `sensor.*` whose `options` contain both an on-grid
+  and an off-grid value (`/off[\s_-]?grid/i`; Sigenergy via sigenergy2mqtt "On Grid"/
+  "Off Grid (auto)", or the `sigen` component's `off_grid_auto`), else a
+  `binary_sensor.*grid_status*|*grid_connect*` (Powerwall: on = connected). Unavailable/
+  unknown → no pill. **Display only**: the optimiser and executor are NOT off-grid aware
+  yet — the plan keeps scheduling imports/exports during an outage (OPEN_ITEMS). Not to be
+  confused with Sigen's `grid_sensor_status` ("Connected"), which is meter comms, not grid
+  presence. This install's push alert on the same transition is a plain HA automation
+  (`automation.grid_on_off_alert`), not a Grid Lens feature.
 Both refresh in place (`_refreshStatus`) rather than through a full header repaint, so the
 rate and battery-power changes every few seconds don't fight the Daily Target sliders.
 **Per-device pills removed 2026-10-28** (user request: too cluttered for this row) —
