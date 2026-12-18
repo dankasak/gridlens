@@ -83,11 +83,15 @@ def _install_stubs() -> None:
 
     opt = _mod("gl.battery_optimizer")
     opt.BatteryOptimizer = type("BatteryOptimizer", (), {})
-    const = _mod("gl.const")
-    const.DOMAIN = "grid_lens"
-    const.CONF_HAS_DEMAND_TARIFF = "has_demand_tariff"
-    const.DEFAULT_DEMAND_WINDOW_HOURS = [15, 16, 17, 18, 19, 20]
-    const.CONF_SHADE_CORRECTION_ENABLED = "shade_correction_enabled"
+    # const.py has no imports at all — load the REAL module so a constant added to
+    # coordinator.py's import list can't silently break this test again (a hand-kept
+    # stub here went stale on 2026-10-18 and the test failed to import until 2026-12-18).
+    c_spec = importlib.util.spec_from_file_location(
+        "gl.const", os.path.join(_COMPONENT, "const.py")
+    )
+    const = importlib.util.module_from_spec(c_spec)
+    sys.modules["gl.const"] = const
+    c_spec.loader.exec_module(const)
     forecast = _mod("gl.advisory.forecast")
     forecast.FlatLoadForecaster = type("FlatLoadForecaster", (), {})
     forecast.ForecastProvider = type("ForecastProvider", (), {})
@@ -96,11 +100,35 @@ def _install_stubs() -> None:
     lh.build_hour_of_day_load = lambda *a, **k: None
     planner = _mod("gl.advisory.planner")
     planner.AdvisoryPlanner = type("AdvisoryPlanner", (), {})
+    planner._BONUS_VALUE_PER_KWH = 0.0
+    tc = _mod("gl.advisory.today_cash")
+    tc.async_attach_actual_cash = lambda *a, **k: None
     rates = _mod("gl.advisory.rates")
     rates.PlanRateForecaster = type("PlanRateForecaster", (), {})
     rp = _mod("gl.retailer_plans")
     rp.build_rate_caps = lambda *a, **k: ([], [], {}, {})
     rp.build_conditional_credits = lambda *a, **k: []
+    rp.build_rate_card = lambda *a, **k: None
+    # plan_calculator imports HA throughout, so it can't be loaded whole — but
+    # _consumed_today_kwh only needs energy_unit_divisor, so lift the REAL function out
+    # of the source rather than re-implementing its Wh/kWh logic in a stub.
+    import ast
+    pc_path = os.path.join(_COMPONENT, "plan_calculator.py")
+    with open(pc_path, encoding="utf-8") as fh:
+        pc_src = fh.read()
+    pc = _mod("gl.plan_calculator")
+    wanted = {"_ENERGY_DIVISORS", "energy_unit_divisor"}  # the function + its unit table
+    found = set()
+    for node in ast.parse(pc_src).body:
+        names = ({node.name} if isinstance(node, ast.FunctionDef) else
+                 {t.id for t in node.targets if isinstance(t, ast.Name)}
+                 if isinstance(node, ast.Assign) else set())
+        if names & wanted:
+            exec(compile("from __future__ import annotations\n"
+                         + ast.get_source_segment(pc_src, node), pc_path, "exec"), pc.__dict__)
+            found |= names & wanted
+    if found != wanted:
+        raise RuntimeError(f"plan_calculator.py no longer defines {sorted(wanted - found)}")
 
     # schedule_grid has zero HA imports by design, so load the REAL module under the
     # synthetic package rather than stubbing it — no behaviour worth faking here.
@@ -239,6 +267,9 @@ def test_deferrable_for_horizon_never_shortens_the_list():
         async def _charge_target(self, sensor_id, live_soc_percent):
             return None
 
+        # Real method: with no load-control manager in hass.data it returns max_kw as is.
+        _planning_max_kw = AdvisoryCoordinator.__dict__["_planning_max_kw"]
+
     out = asyncio.run(deferrable_for_horizon(_Coord(), _Bundle()))
     assert len(out) == 3, f"expected all 3 devices to keep their position, got {len(out)}: {out}"
     assert out[0]["sensor_id"] == "sensor.a" and out[0]["daily_kwh"] == 5.0
@@ -284,6 +315,9 @@ def test_deferrable_for_horizon_carries_consumed_today_kwh_through():
 
         async def _charge_target(self, sensor_id, live_soc_percent):
             return None
+
+        # Real method: with no load-control manager in hass.data it returns max_kw as is.
+        _planning_max_kw = AdvisoryCoordinator.__dict__["_planning_max_kw"]
 
     out = asyncio.run(deferrable_for_horizon(_Coord(), _Bundle()))
     assert out[0]["consumed_today_kwh"] == 8.9, out[0]
