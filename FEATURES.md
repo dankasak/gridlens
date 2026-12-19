@@ -2266,22 +2266,19 @@ more. Today:
   slot's existing bonus as capacity already spoken for, so it can't push the total past the
   rating either). Plan comparison never sets `bonus_value`. A min-SOC device (§ long-term
   minimum SOC) is the exception to the day-0 scope: its bonus window is the whole horizon.
-- **Bonus timing tie-break (2026-12-20): earliest day first, then solar-covered slots
-  first within a day.** Bonus earns the same 1c in every slot and all spill is valued $0,
-  so "soak today's surplus" vs "soak tomorrow's" is an exact tie for a multi-day bonus
-  window — the solver flipped between them on successive replans (the Xpeng's Sunday block
-  moved to Monday overnight). Each later day now costs `_BONUS_LATER_DAY_PENALTY`
-  (0.2c/kWh) — a real preference, not just a tie-break, because the house battery's
-  `soc_reward` (0.03c per slot held) otherwise beat it whenever the device's window closes
-  before the spill starts (Sunday window ends 11:30, spill from 12:00: taking morning sun
-  into the car delays the battery's fill a few slots, so the whole block went to Monday).
-  Owner's call (2026-12-20): drawing the house battery down into the car **after sunrise**
-  is fine on a big-surplus day — **every sunny slot (any solar surplus) earns the full credit**, part-sun
-  included. **Dark slots earn no earlier-day credit**, so it never
-  drains the house battery into the car pre-dawn (the 2026-11-12 shape). Within a day,
-  solar-covered slots first (0.0003 spread). Ignores `charge_timing_preference` — its
-  "just in time" default would push spill soaking late. Known gap: `soc_reward` itself
-  doesn't know the battery will hit 100% and spill later anyway.
+- **Bonus timing: today's sunny slots first (2026-12-20).** Owner's spec: greedy surplus
+  consumption drains the house battery into the device, down to its floor, to the extent
+  later $0 spill (export below the Minimum Export Price) will refill it. Bonus drawn on any
+  later day — or in a dark slot today — costs `_BONUS_LATER_DAY_PENALTY` (0.6c/kWh), enough
+  to beat the house battery's `soc_reward` (0.03c per *slot* held, so per-hour cost doubles
+  at 30-min resolution) over a full morning-to-afternoon refill, still under the 1c bonus
+  value. Dark slots rank as "later", so a window closing before sunrise never drains the
+  battery pre-dawn (the 2026-11-12 shape). Within that, solar-covered slots first (0.0003
+  spread). Ignores `charge_timing_preference` — its "just in time" default would push spill
+  soaking late. History: a flat tie-break, then a 0.2c/day ladder, both lost to
+  `soc_reward` live (Xpeng home until 11:30 started at 10:30, left with the battery at 34%).
+  A device under a manual Force On/Off override gets no bonus at all, and Force On's draw
+  is not modelled in the plan (known gap).
 - **The per-device SOC curve (`defer_N_soc`) includes bonus draw (2026-12-19).** It used to
   integrate `def_i` only, so a bonus-only charge block drew SOC sagging through it.
 - **Consolidation never touches a battery-discharge slot (2026-12-08).** The bonus makes the
