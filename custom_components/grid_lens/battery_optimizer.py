@@ -2305,6 +2305,11 @@ class BatteryOptimizer:
                 )
                 per_dev = row.get('deferrable_per_device') or []
                 e = per_dev[i] if i < len(per_dev) else 0.0
+                # Plus the LP-bonus draw: the LP's own SOC equality already credits it
+                # (A_eq bonus_idx terms above), so leaving it out here drew the curve
+                # sagging straight through a bonus-only charge block (2026-12-19).
+                bon = row.get('bonus_per_device') or []
+                e += bon[i] if i < len(bon) else 0.0
                 soc_kwh = min(spec['max_kwh'], soc_kwh + spec['eta'] * e)
                 if spec.get('drain'):
                     # Min-SOC mode: the planned curve includes the forecast drive, so the

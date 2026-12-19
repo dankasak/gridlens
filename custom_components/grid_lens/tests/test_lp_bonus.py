@@ -32,6 +32,7 @@ What's covered:
   8. Bonus is scoped to day 0 (no bonus on later calendar days).
   9. Minimum Export Price: below-floor export counts as spill.
  10. The bonus can land in SLOT 0 — the only slot live control would act on.
+ 11. The reported per-device SOC curve rises through bonus-only charge slots.
 
 Run:  python3 test_lp_bonus.py
 """
@@ -222,6 +223,25 @@ def test_bonus_can_land_in_slot_0():
     check("10. slot 0 def + bonus <= max_kw",
           slot0["deferrable_per_device"][0] + b[0] <= 2.0 + 1e-6,
           f"def={slot0['deferrable_per_device'][0]:.3f} bonus={b[0]:.3f}")
+
+
+def test_soc_curve_includes_bonus():
+    """The card's dashed SOC line (deferrable_soc_percent) must climb through a
+    bonus-only charge block. It integrated only def_i, so a morning of pure LP-bonus
+    EV charging drew SOC sagging downward (2026-12-19, Xpeng)."""
+    opt = _optimizer()
+    dev = _dev(max_kw=7.0, daily=0.0, soc_capacity_kwh=60.0, soc_initial_percent=50.0,
+               soc_max_percent=90.0, soc_charge_efficiency_percent=90.0)
+    res = _solve(opt, _solar(10.0), LOAD, IMP, [0.0] * 24, [dev])
+    sched = res["schedule"]
+    b = _bonus(res)
+    socs = [r.get("deferrable_soc_percent", {}).get(0) for r in sched]
+    pairs = [(t, b[t]) for t in range(len(sched) - 1)
+             if b[t] > 0.1 and socs[t] is not None and socs[t + 1] is not None]
+    check("11. scenario has bonus charge with a tracked SOC", bool(pairs),
+          f"bonus={sum(b):.2f}")
+    bad = [(t, socs[t], socs[t + 1]) for t, _ in pairs if socs[t + 1] <= socs[t] + 1e-6]
+    check("11. SOC curve rises through bonus slots", not bad, f"flat/falling at {bad[:3]}")
 
 
 if __name__ == "__main__":
