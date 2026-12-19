@@ -33,6 +33,7 @@ What's covered:
   9. Minimum Export Price: below-floor export counts as spill.
  10. The bonus can land in SLOT 0 — the only slot live control would act on.
  11. The reported per-device SOC curve rises through bonus-only charge slots.
+ 12. A multi-day bonus window (min-SOC EV) takes today's free spill before tomorrow's.
 
 Run:  python3 test_lp_bonus.py
 """
@@ -242,6 +243,30 @@ def test_soc_curve_includes_bonus():
           f"bonus={sum(b):.2f}")
     bad = [(t, socs[t], socs[t + 1]) for t, _ in pairs if socs[t + 1] <= socs[t] + 1e-6]
     check("11. SOC curve rises through bonus slots", not bad, f"flat/falling at {bad[:3]}")
+
+
+def test_bonus_prefers_today_over_tomorrow():
+    """A min-SOC EV's bonus window spans the whole horizon. With identical $0 spill on
+    both days and only one day's worth of headroom, today vs tomorrow is an exact tie
+    the solver used to resolve arbitrarily — the Xpeng's Sunday block flipped to
+    Monday between replans (2026-12-20). The bonus tie-break must pick today.
+    Guard, not a reproduction: scipy happened to resolve this synthetic tie toward
+    day 0 even before the tie-break existed (checked 2026-12-20, 7 variants) —
+    vertex choice on an exact tie isn't controllable from a test."""
+    opt = _optimizer(capacity=10.0, rate=5.0)
+    solar = _solar(8.0) * 2
+    dev = _dev(max_kw=7.0, daily=0.0, soc_capacity_kwh=60.0, soc_initial_percent=80.0,
+               soc_max_percent=90.0, soc_charge_efficiency_percent=90.0,
+               soc_min_percent=40.0, soc_min_value=0.5, soc_min_slot=24)
+    res = _solve(opt, solar, LOAD * 2, IMP * 2, [0.0] * 48, [dev],
+                 slot_day_index=[0] * 24 + [1] * 24)
+    b = _bonus(res)
+    day0, day1 = sum(b[:24]), sum(b[24:])
+    headroom = 60.0 * 0.10 / 0.9
+    check("12. bonus fills headroom", day0 + day1 > headroom - 0.05,
+          f"day0={day0:.2f} day1={day1:.2f} headroom={headroom:.2f}")
+    check("12. bonus taken today, not deferred to tomorrow", day1 < 0.05,
+          f"day0={day0:.2f} day1={day1:.2f}")
 
 
 if __name__ == "__main__":
