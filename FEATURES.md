@@ -2276,7 +2276,8 @@ more. Today:
   before the spill starts (Sunday window ends 11:30, spill from 12:00: taking morning sun
   into the car delays the battery's fill a few slots, so the whole block went to Monday).
   Owner's call (2026-12-20): drawing the house battery down into the car **after sunrise**
-  is fine on a big-surplus day. **Dark slots earn no earlier-day credit**, so it never
+  is fine on a big-surplus day — **every sunny slot (any solar surplus) earns the full credit**, part-sun
+  included. **Dark slots earn no earlier-day credit**, so it never
   drains the house battery into the car pre-dawn (the 2026-11-12 shape). Within a day,
   solar-covered slots first (0.0003 spread). Ignores `charge_timing_preference` — its
   "just in time" default would push spill soaking late. Known gap: `soc_reward` itself
