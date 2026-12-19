@@ -88,11 +88,13 @@ _NO_PREFERENCE = "no_preference"
 # way: latest-before-the-floor slot cheapest.
 _CHARGE_TIMING_TIE_BREAK_MAGNITUDE = 0.0003
 
-# $/kWh per calendar day later that LP-bonus energy is drawn (see the bonus timing block
-# in optimize_hourly_schedule): big enough to beat soc_reward over a short house-battery
-# fill delay, small enough to lose to a long discharge-into-the-device-and-refill, and far
-# below the 1c bonus_value.
-_BONUS_LATER_DAY_PENALTY = 0.002
+# $/kWh charged on LP-bonus energy drawn on any day AFTER today, or in a dark slot today
+# (see the bonus timing block in optimize_hourly_schedule). Sized to beat soc_reward
+# (0.0003 per SLOT held — so it doubles per hour at 30-min resolution) over a full
+# morning-to-afternoon refill: 0.006 covers ~20 slots (10 h at 30 min) of the house
+# battery being held lower, so "drain it into the car now, refill from $0 spill later"
+# wins. Still below the 1c bonus_value, so later-day bonus is still worth taking.
+_BONUS_LATER_DAY_PENALTY = 0.006
 
 
 def _solar_first_slot_order(
@@ -1643,18 +1645,20 @@ class BatteryOptimizer:
                     t for d in sorted(by_day)
                     for t in _solar_first_slot_order(True, by_day[d], surplus, demand)
                 ]
-                day_rank = {d: k for k, d in enumerate(sorted(by_day))}
-                # Only SUNNY slots earn the earlier-day credit (owner's call 2026-12-20:
-                # drawing the house battery into the car is fine once the sun is up on a
-                # big-surplus day). A slot with no solar surplus ranks behind every sunny
-                # slot of every day, so a window closing before sunrise never drains the
-                # house battery into the car pre-dawn (~1.4 kWh in the test rig) — the
-                # 2026-11-12 shape. A coverage-scaled version (credit ∝ surplus/rating)
-                # shipped briefly in cf571f2 by mistake: it priced today's part-sun
-                # morning slots ABOVE tomorrow's, deferring the block again.
-                n_rank = len(day_rank)
+                # Binary: TODAY's sunny slots vs everything else (later days, and dark
+                # slots today). Owner's spec (2026-12-20): greedy surplus consumption
+                # should drain the house battery into the device, down to its floor, to
+                # the extent later $0 spill will refill it — so today's surplus must win
+                # over tomorrow's even when that means holding the battery lower for
+                # hours. A per-day ladder (0.002 × day index, cf571f2/d51eb79) lost to
+                # soc_reward at 30-min resolution and would push day 2+ past bonus_value
+                # at any size big enough to win. Dark slots rank with "later" so a window
+                # closing before sunrise still never drains the battery pre-dawn (the
+                # 2026-11-12 shape). Later days are ordered among themselves by the
+                # 0.0003 spread only — they're re-planned before they're acted on.
+                first_day = _bonus_day_of.get(0, 0)  # the day of slot 0 = "today"
                 rank_day = {
-                    t: (day_rank[d] if surplus.get(t, 0.0) > 1e-6 else n_rank)
+                    t: (0 if d == first_day and surplus.get(t, 0.0) > 1e-6 else 1)
                     for d, ts in by_day.items() for t in ts
                 }
                 step = _CHARGE_TIMING_TIE_BREAK_MAGNITUDE / (len(order) - 1)

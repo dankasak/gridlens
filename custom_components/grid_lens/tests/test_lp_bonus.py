@@ -39,6 +39,8 @@ What's covered:
  14. ...but never by draining the house battery into the device before sunrise.
  15. Part-sun morning slots earn the full earlier-day credit: today's in-window sun
      goes to the device rather than being exported later while tomorrow takes the rest.
+ 16. At 30-min resolution (live), the house battery is drained into the device down to
+     its floor by the time the window closes, when later $0 spill refills it.
 
 Run:  python3 test_lp_bonus.py
 """
@@ -315,6 +317,38 @@ def test_part_sun_morning_counts_as_today():
     day0 = sum(b[:24])
     check("15. most of today's in-window sun goes to the device", day0 > 10.0,
           f"day0={day0:.2f} day1={sum(b[24:]):.2f}")
+
+
+def test_battery_drained_to_floor_at_half_hour_resolution():
+    """Live 2026-12-20, Xpeng home until 11:30, ~40 kWh of $0 spill from midday. Owner's
+    spec: drain the house battery into the car, down to its floor, to the extent later
+    spill refills it. soc_reward is per SLOT, so at 30-min resolution holding the
+    battery lower costs twice what the hourly rig sees — the 0.2c/day ladder lost to it
+    and the car started at 09:30 with the battery still at 34% when it left. Before:
+    day0=11.8 kWh, battery 34% at 11:30. After: ~15 kWh, battery at its 20% floor."""
+    def half(xs):
+        return [x / 2 for x in xs for _ in (0, 1)]
+    solar = half(_solar(9.0)) * 2
+    imp = ([0.216] * 30 + [0.542] * 12 + [0.216] * 6) * 2
+    exp = ([0.03] * 34 + [0.28] * 8 + [0.03] * 6) * 2
+    mask = ([1.0 if t < 23 else 0.0 for t in range(48)]
+            + [1.0 if 19 <= t < 30 else 0.0 for t in range(48)])
+    dev = _dev(max_kw=7.68, daily=0.0, soc_capacity_kwh=87.5, soc_initial_percent=70.0,
+               soc_max_percent=90.0, soc_charge_efficiency_percent=90.0, soc_min_percent=40.0,
+               soc_min_value=0.5, soc_min_slot=48, hour_mask=mask)
+    opt = BatteryOptimizer(capacity_kwh=22.7, max_charge_rate_kw=10.0, max_discharge_rate_kw=10.0,
+                           efficiency_percent=95.0, min_soc_percent=20.0, max_soc_percent=100.0)
+    res = opt.optimize_hourly_schedule(
+        solar, [0.25] * 96, imp, exp, initial_soc_percent=39.0, deferrable_loads=[dev],
+        timestep_hours=0.5, slot_day_index=[0] * 48 + [1] * 48,
+        soc_reward=0.0003, terminal_soc_value=0.03, min_export_price=0.05,
+    )
+    b = _bonus(res)
+    soc_at_close = res["schedule"][23]["soc_percent"]   # 11:30, window just closed
+    check("16. car takes today's available energy", sum(b[:48]) > 14.5,
+          f"day0={sum(b[:48]):.1f} day1={sum(b[48:]):.1f}")
+    check("16. house battery at its floor when the car leaves", soc_at_close < 21.0,
+          f"soc@11:30={soc_at_close:.1f}%")
 
 
 if __name__ == "__main__":
