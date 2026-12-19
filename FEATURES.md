@@ -2279,6 +2279,14 @@ more. Today:
   `soc_reward` live (Xpeng home until 11:30 started at 10:30, left with the battery at 34%).
   A device under a manual Force On/Off override gets no bonus at all, and Force On's draw
   is not modelled in the plan (known gap).
+- **Live control follows a planned battery drain (2026-12-20).** The modulating loop's
+  battery-priority correction (pull a device back by live battery discharge) now counts only
+  discharge *beyond* the plan's own `power_w` in a DISCHARGE slot — otherwise it cut the car
+  every time the plan deliberately funded it from the battery. Returning a device to Auto
+  waits for the re-plan (the plan in hand was solved with the override active, giving the
+  device no draw) and re-ticks it the moment the fresh plan lands; battery priority also
+  ignores the first 180 s after an override clears, while the smoothed discharge reading
+  still reflects the override's own forced draw.
 - **The per-device SOC curve (`defer_N_soc`) includes bonus draw (2026-12-19).** It used to
   integrate `def_i` only, so a bonus-only charge block drew SOC sagging through it.
 - **Consolidation never touches a battery-discharge slot (2026-12-08).** The bonus makes the
