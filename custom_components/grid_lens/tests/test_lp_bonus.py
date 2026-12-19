@@ -34,6 +34,9 @@ What's covered:
  10. The bonus can land in SLOT 0 — the only slot live control would act on.
  11. The reported per-device SOC curve rises through bonus-only charge slots.
  12. A multi-day bonus window (min-SOC EV) takes today's free spill before tomorrow's.
+ 13. ...even when the device's window closes BEFORE today's spill starts (the live
+     2026-12-20 shape): soc_reward alone used to push the whole block to tomorrow.
+ 14. ...but never by draining the house battery into the device before sunrise.
 
 Run:  python3 test_lp_bonus.py
 """
@@ -267,6 +270,38 @@ def test_bonus_prefers_today_over_tomorrow():
           f"day0={day0:.2f} day1={day1:.2f} headroom={headroom:.2f}")
     check("12. bonus taken today, not deferred to tomorrow", day1 < 0.05,
           f"day0={day0:.2f} day1={day1:.2f}")
+
+
+def _closing_window_solve(close_hour):
+    """Device allowed 00:00-close_hour today, 09:00-15:00 tomorrow; strong sun both days."""
+    mask = ([1.0 if t < close_hour else 0.0 for t in range(24)]
+            + [1.0 if 9 <= t < 15 else 0.0 for t in range(24)])
+    dev = _dev(max_kw=7.0, daily=0.0, soc_capacity_kwh=60.0, soc_initial_percent=70.0,
+               soc_max_percent=90.0, soc_charge_efficiency_percent=90.0,
+               soc_min_percent=40.0, soc_min_value=0.5, soc_min_slot=24, hour_mask=mask)
+    return _solve(_optimizer(capacity=10.0, rate=5.0), _solar(8.0) * 2, LOAD * 2, IMP * 2,
+                  [0.0] * 48, [dev], slot_day_index=[0] * 24 + [1] * 24, soc=60.0)
+
+
+def test_bonus_today_when_window_closes_before_spill():
+    """Live 2026-12-20: Sunday window closed 11:30, spill from 12:00. Taking morning
+    solar into the car delays the house battery's fill by a few slots, which soc_reward
+    priced above the 0.0003 tie-break, so the plan deferred the block to Monday.
+    _BONUS_LATER_DAY_PENALTY must win. Reproduces: the pre-penalty code gave
+    day0=0.40 day1=12.93 here."""
+    b = _bonus(_closing_window_solve(11))
+    day0, day1 = sum(b[:24]), sum(b[24:])
+    check("13. window closes before spill -> bonus still mostly today", day0 > day1,
+          f"day0={day0:.2f} day1={day1:.2f}")
+
+
+def test_bonus_no_predawn_battery_drain():
+    """Window closing at 06:00 (dark): the only way to bonus today is discharging the
+    house battery into the device before sunrise — the 2026-11-12 shape. Dark slots get
+    no earlier-day credit, so it must wait for tomorrow's sun."""
+    b = _bonus(_closing_window_solve(6))
+    check("14. no pre-dawn bonus from the house battery", sum(b[:24]) < 0.05,
+          f"day0={sum(b[:24]):.2f}")
 
 
 if __name__ == "__main__":

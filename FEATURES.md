@@ -2270,9 +2270,17 @@ more. Today:
   first within a day.** Bonus earns the same 1c in every slot and all spill is valued $0,
   so "soak today's surplus" vs "soak tomorrow's" is an exact tie for a multi-day bonus
   window — the solver flipped between them on successive replans (the Xpeng's Sunday block
-  moved to Monday overnight). A 0.0003 $/kWh nudge (same magnitude as `def_i`'s
-  charge-timing tie-break) now resolves it toward today. Deliberately ignores the device's
-  `charge_timing_preference` — its "just in time" default would push spill soaking late.
+  moved to Monday overnight). Each later day now costs `_BONUS_LATER_DAY_PENALTY`
+  (0.2c/kWh) — a real preference, not just a tie-break, because the house battery's
+  `soc_reward` (0.03c per slot held) otherwise beat it whenever the device's window closes
+  before the spill starts (Sunday window ends 11:30, spill from 12:00: taking morning sun
+  into the car delays the battery's fill a few slots, so the whole block went to Monday).
+  Owner's call (2026-12-20): drawing the house battery down into the car **after sunrise**
+  is fine on a big-surplus day. **Dark slots earn no earlier-day credit**, so it never
+  drains the house battery into the car pre-dawn (the 2026-11-12 shape). Within a day,
+  solar-covered slots first (0.0003 spread). Ignores `charge_timing_preference` — its
+  "just in time" default would push spill soaking late. Known gap: `soc_reward` itself
+  doesn't know the battery will hit 100% and spill later anyway.
 - **The per-device SOC curve (`defer_N_soc`) includes bonus draw (2026-12-19).** It used to
   integrate `def_i` only, so a bonus-only charge block drew SOC sagging through it.
 - **Consolidation never touches a battery-discharge slot (2026-12-08).** The bonus makes the

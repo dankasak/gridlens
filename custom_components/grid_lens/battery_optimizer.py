@@ -88,6 +88,12 @@ _NO_PREFERENCE = "no_preference"
 # way: latest-before-the-floor slot cheapest.
 _CHARGE_TIMING_TIE_BREAK_MAGNITUDE = 0.0003
 
+# $/kWh per calendar day later that LP-bonus energy is drawn (see the bonus timing block
+# in optimize_hourly_schedule): big enough to beat soc_reward over a short house-battery
+# fill delay, small enough to lose to a long discharge-into-the-device-and-refill, and far
+# below the 1c bonus_value.
+_BONUS_LATER_DAY_PENALTY = 0.002
+
 
 def _solar_first_slot_order(
     prefer_early: bool, slots: List[int], surplus_kwh: Dict[int, float], demand_kwh: float,
@@ -1600,8 +1606,9 @@ class BatteryOptimizer:
         _bonus_day_of = {t: d for d, (_k, _slots) in enumerate(day_groups) for t in _slots}
         for i, idx in bonus_idx.items():
             c_obj[idx:idx + bonus_slots[i]] = -float(deferrable_loads[i]['bonus_value'])
-            # Timing tie-break for the bonus: EARLIEST DAY first, then solar-covered
-            # slots first within a day (_solar_first_slot_order). Bonus earns the same
+            # Timing preference for the bonus: EARLIEST DAY first (a real per-day
+            # penalty, _BONUS_LATER_DAY_PENALTY), then solar-covered slots first within
+            # a day (_solar_first_slot_order, tie-break magnitude). Bonus earns the same
             # bonus_value in every slot, and every spill slot is valued $0, so without
             # this a min-SOC EV (bonus window = whole horizon) was an exact tie between
             # today's surplus and tomorrow's and the solver flipped between them on
@@ -1610,8 +1617,17 @@ class BatteryOptimizer:
             # wrong side of the tie: tomorrow's forecast may not hold, and a rolling
             # horizon can keep re-deferring it. Deliberately NOT the device's
             # charge_timing_preference: its default "just in time" would push spill
-            # soaking as late as possible, exactly the re-deferral shape. Same total
-            # magnitude as def_i's nudge — far below bonus_value, so it only breaks ties.
+            # soaking as late as possible, exactly the re-deferral shape.
+            # Why the day step is a real penalty, not a tie-break (2026-12-20): with only
+            # the 0.0003 spread, soc_reward (0.0003 per slot the HOUSE battery is held
+            # lower) still won — taking morning solar into the car today delays the house
+            # battery's fill by a few slots, so the plan pushed the whole block to Monday
+            # even with 42 kWh of $0 spill later today. 0.002/day beats a short delay
+            # (~4-6 slots ≈ 0.0012-0.0018) but NOT discharging the house battery into the
+            # car and refilling it hours later (~10 slots ≈ 0.003) — the 2026-11-12
+            # pre-dawn-drain protection still holds. Well below bonus_value (0.01), so it
+            # never turns a priced decision. Dark slots get no earlier-day credit at
+            # all (see rank_day below).
             mask = deferrable_loads[i].get('hour_mask')
             reachable = [
                 t for t in range(bonus_slots[i])
@@ -1627,9 +1643,24 @@ class BatteryOptimizer:
                     t for d in sorted(by_day)
                     for t in _solar_first_slot_order(True, by_day[d], surplus, demand)
                 ]
+                day_rank = {d: k for k, d in enumerate(sorted(by_day))}
+                # The earlier-day credit is earned only in proportion to how much of
+                # the device's rating the slot's OWN solar surplus covers: a dark slot
+                # ranks behind every fully-sunny slot of every day, a weak-sun slot
+                # nearly so. Otherwise a car window closing before (or just after)
+                # sunrise had the house battery discharged into the car to grab
+                # "today's" bonus (~1.4 kWh pre-dawn in the test rig) — the 2026-11-12
+                # shape. Still ≤ n_days × 0.002, under bonus_value, so genuinely free
+                # dark-hour import can still be soaked.
+                n_rank = len(day_rank)
+                rank_day = {}
+                for d, ts in by_day.items():
+                    for t in ts:
+                        cover = min(1.0, surplus.get(t, 0.0) / demand) if demand > 0 else 0.0
+                        rank_day[t] = day_rank[d] * cover + n_rank * (1.0 - cover)
                 step = _CHARGE_TIMING_TIE_BREAK_MAGNITUDE / (len(order) - 1)
                 for r, t in enumerate(order):
-                    c_obj[idx + t] += step * r
+                    c_obj[idx + t] += step * r + _BONUS_LATER_DAY_PENALTY * rank_day[t]
         # Min-SOC shortfall: each kWh the device ends its rolling window short of its
         # minimum costs soc_min_value $/kWh. Capped on purpose (the owner's call,
         # 2026-12-18): above that price it is cheaper to let the EV dip below its
