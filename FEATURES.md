@@ -2264,7 +2264,17 @@ more. Today:
   planned draw (`battery_optimizer.py`'s "Bonus shares the device's rating with its planned
   draw" constraint; `consolidate_deferrable_schedule`'s slot-fragmentation cleanup treats a
   slot's existing bonus as capacity already spoken for, so it can't push the total past the
-  rating either). Plan comparison never sets `bonus_value`.
+  rating either). Plan comparison never sets `bonus_value`. A min-SOC device (§ long-term
+  minimum SOC) is the exception to the day-0 scope: its bonus window is the whole horizon.
+- **Bonus timing tie-break (2026-12-20): earliest day first, then solar-covered slots
+  first within a day.** Bonus earns the same 1c in every slot and all spill is valued $0,
+  so "soak today's surplus" vs "soak tomorrow's" is an exact tie for a multi-day bonus
+  window — the solver flipped between them on successive replans (the Xpeng's Sunday block
+  moved to Monday overnight). A 0.0003 $/kWh nudge (same magnitude as `def_i`'s
+  charge-timing tie-break) now resolves it toward today. Deliberately ignores the device's
+  `charge_timing_preference` — its "just in time" default would push spill soaking late.
+- **The per-device SOC curve (`defer_N_soc`) includes bonus draw (2026-12-19).** It used to
+  integrate `def_i` only, so a bonus-only charge block drew SOC sagging through it.
 - **Consolidation never touches a battery-discharge slot (2026-12-08).** The bonus makes the
   LP happy to run a device in the morning off solar + battery (refilled later from $0
   spill). `_reprice_slot` holds charge/discharge fixed, so moving that device's `def_i` out
