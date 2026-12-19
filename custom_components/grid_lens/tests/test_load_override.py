@@ -269,6 +269,33 @@ async def _run_manager_restore_ticks_enabled_device():
     assert len(_turn_ons(hass)) == n_on + 1
 
 
+async def _run_manager_restore_waits_for_fresh_plan():
+    """2026-12-20: Force On -> Auto ticked the device against the plan solved WHILE the
+    override was active (no bonus, no planned draw for an overridden device), cutting the
+    Xpeng to 0 ~60 ms before the fresh plan landed. Now: a restore whose plan predates
+    the change waits, and set_plan() re-ticks the device as soon as the fresh plan lands."""
+    m, hass = _mgr()
+    tasks = []
+    hass.async_create_task = lambda coro: tasks.append(coro)
+    await m.set_entitled(True)
+    await m.enable(0)
+    m.set_plan(_plan_on(_NOW[0]), updated_at=_NOW[0])
+    await m._tick(_NOW[0])                            # plan establishes ON
+    await m.set_override(0, "off")                    # user: instant off
+    n_on = len(_turn_ons(hass))
+    _NOW[0] = _NOW[0] + timedelta(seconds=5)          # restore happens after the plan
+    try:
+        await m.set_override(0, None)
+        assert m.get_override(0) is None
+        assert len(_turn_ons(hass)) == n_on, "acted on the stale plan"
+        m.set_plan(_plan_on(_NOW[0]), updated_at=_NOW[0])   # the fresh plan lands
+        assert len(tasks) == 1, tasks
+        await tasks[0]
+        assert len(_turn_ons(hass)) == n_on + 1, "fresh plan did not re-tick the device"
+    finally:
+        _NOW[0] = _T0
+
+
 async def _run_manager_unknown_index():
     m, _hass = _mgr()
     assert (await m.set_override(5, "off")) is False
@@ -288,6 +315,7 @@ if __name__ == "__main__":
         ("restore_persisted_without_actuation", lambda: _run_async(_run_restore_persisted_without_actuation)),
         ("manager_force_works_when_disabled_and_unentitled", lambda: _run_async(_run_manager_force_works_when_disabled_and_unentitled)),
         ("manager_restore_ticks_enabled_device", lambda: _run_async(_run_manager_restore_ticks_enabled_device)),
+        ("manager_restore_waits_for_fresh_plan", lambda: _run_async(_run_manager_restore_waits_for_fresh_plan)),
         ("manager_unknown_index", lambda: _run_async(_run_manager_unknown_index)),
     ]
     passed = 0

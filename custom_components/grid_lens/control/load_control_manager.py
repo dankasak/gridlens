@@ -251,6 +251,12 @@ class LoadControlManager:
         # one shared filter, not per-device, since discharge_w is a single plant-level
         # reading every modulating device's correction reads from the same tick.
         self._discharge_ema_w: Optional[float] = None
+        # device index -> end of the post-override battery-priority grace (see
+        # _modulation_target_w).
+        self._battery_priority_grace_until: dict[int, datetime] = {}
+        # Devices returned to Auto while the plan in hand predated the change — re-ticked
+        # by set_plan() when the fresh plan arrives (see set_override).
+        self._pending_restore: set[int] = set()
         self._discharge_ema_at: Optional[datetime] = None
 
         # Inverter/plant AC output ceiling (see const.py's CONF_MAX_AC_OUTPUT_KW) — None
@@ -403,9 +409,29 @@ class LoadControlManager:
     def set_plan(self, intervals: list[DispatchInterval], updated_at: Optional[datetime] = None) -> None:
         self._plan = sorted(intervals, key=lambda iv: iv.start)
         self._plan_updated_at = updated_at or dt_util.now()
+        if self._pending_restore:
+            # Devices returned to Auto while the plan in hand predated the change (see
+            # set_override): act on this fresh plan now.
+            pending = sorted(self._pending_restore)
+            self._pending_restore.clear()
+            create = getattr(self.hass, "async_create_task", None)
+            if create is not None:
+                create(self._restore_ticks(pending))
         if self._degraded:
             _LOGGER.info("Load control: fresh plan received — clearing degraded state")
         self._degraded = False
+
+    async def _restore_ticks(self, indices: list[int]) -> None:
+        """Tick each device that was returned to Auto against a stale plan, now that the
+        fresh plan has landed (set_plan). Skips anything re-overridden or disabled since."""
+        now = dt_util.now()
+        for index in indices:
+            c = self.controllers.get(index)
+            if c is None or c.override is not None or not self._enabled.get(index, False):
+                continue
+            await self._tick_device(index, now)
+            if index in self._modulating:
+                await self._fast_tick_device(index, now)
 
     # ------------------------------------------------------------------ listeners
     def set_state_listener(self, index: int, callback: Optional[Callable]) -> None:
@@ -549,7 +575,13 @@ class LoadControlManager:
         if c is None:
             return False
         want = None if mode is None else (mode == "on")
-        await c.set_override(want, dt_util.now(), actuate=actuate)
+        change_at = dt_util.now()
+        await c.set_override(want, change_at, actuate=actuate)
+        if want is None:
+            # See the grace note in _modulation_target_w's battery-priority correction.
+            self._battery_priority_grace_until[index] = change_at + timedelta(
+                seconds=_BATTERY_PRIORITY_SMOOTHING_TAU_S
+            )
         self._notify(index)
         # A Force On/Off/Auto change moves this device's availability mask for the LP
         # (see advisory/coordinator.py's _deferrable_for_horizon) — re-plan now rather
@@ -557,6 +589,18 @@ class LoadControlManager:
         request_reoptimize(self.hass, self.entry.entry_id)
         if want is None and actuate and self._enabled.get(index, False):
             now = dt_util.now()
+            if self._plan_updated_at is not None and self._plan_updated_at < change_at:
+                # The plan in hand was solved WHILE the override was active — an overridden
+                # device gets no bonus and no planned draw there — so acting on it now would
+                # stop the device for one stale plan (found 2026-12-20: Force On → Auto cut
+                # the Xpeng to 0 ~60 ms before the fresh plan, with 3.6 kW for it, landed;
+                # the crossing dwell then kept it off). The re-plan requested above lands
+                # within seconds; until then the device
+                # simply stays where the override left it — set_plan() re-ticks it the
+                # moment that fresh plan arrives (_pending_restore), so an on/off device
+                # doesn't wait for its 5-minute clock.
+                self._pending_restore.add(index)
+                return True
             await self._tick_device(index, now)
             if index in self._modulating:
                 # Returning to Auto must re-establish the setpoint now, not at the next fast
@@ -961,8 +1005,29 @@ class LoadControlManager:
         # reading turned this correction into a self-sustaining oscillator with the very
         # setpoint swings it was causing (found 2026-09-27).
         smoothed_discharge_w = self._smoothed_discharge_w(discharge_w, now)
-        if smoothed_discharge_w > 0.0 and target_w > 0.0:
-            relieved_w = max(0.0, target_w - smoothed_discharge_w - _BATTERY_PRIORITY_BIAS_W)
+        # Only discharge the plan did NOT schedule counts (2026-12-20). The LP now plans to
+        # drain the house battery into a bonus device when later $0 spill refills it (owner's
+        # spec; battery_optimizer's _BONUS_LATER_DAY_PENALTY), so in a DISCHARGE slot the
+        # battery funding this device IS the plan, not evidence the plan was too optimistic.
+        # Correcting against the whole reading cut the Xpeng to 0 on the switch back to Auto
+        # and would have blocked every planned drain. Discharge beyond the slot's planned
+        # power_w is still corrected, so the 2026-09-11 too-optimistic-forecast case holds.
+        planned_discharge_w = 0.0
+        if current is not None and current.action == "discharge":
+            planned_discharge_w = max(0.0, float(current.power_w or 0.0))
+        unplanned_discharge_w = smoothed_discharge_w - planned_discharge_w
+        # Grace after a manual override is cleared: the smoothed reading (tau
+        # _BATTERY_PRIORITY_SMOOTHING_TAU_S) still reflects the override's OWN forced draw
+        # — Force On at 32 A had the battery discharging ~4 kW — so the first Auto ticks
+        # read it as "battery covering a shortfall" and cut the car to 0 (2026-12-20).
+        grace_until = self._battery_priority_grace_until.get(index)
+        if grace_until is not None:
+            if now < grace_until:
+                unplanned_discharge_w = 0.0
+            else:
+                self._battery_priority_grace_until.pop(index, None)
+        if unplanned_discharge_w > 0.0 and target_w > 0.0:
+            relieved_w = max(0.0, target_w - unplanned_discharge_w - _BATTERY_PRIORITY_BIAS_W)
             if relieved_w < target_w:
                 _LOGGER.debug(
                     "%s: battery_priority pulls target_w %.0f -> %.0f "

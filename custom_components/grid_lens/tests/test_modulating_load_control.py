@@ -1534,6 +1534,73 @@ async def _run_manager_target_battery_priority_below_plan():
     assert target == 1388.0 and source == "battery_priority", (target, source)  # 2100-562-150
 
 
+async def _run_manager_target_battery_priority_planned_discharge_not_corrected():
+    """2026-12-20: the LP now plans to drain the house battery into a bonus device when
+    later $0 spill refills it. In a DISCHARGE slot, discharge up to the plan's own
+    power_w is the plan working, not evidence it was too optimistic — correcting against
+    it cut the Xpeng to 0 and would have blocked every planned drain. Only the excess
+    beyond the planned figure is corrected."""
+    m, hass = _mod_mgr(
+        grid_power_sensor="sensor.grid",
+        battery_charge_power_sensor="sensor.batt_charge",
+        battery_discharge_power_sensor="sensor.batt_discharge",
+    )
+    plan = [DispatchInterval(
+        start=_T0 - timedelta(minutes=1), action=BatteryAction.DISCHARGE, power_w=3000.0,
+        import_rate=0.30, export_rate=0.20, deferrable_w=[7000.0],
+    )]
+    m.set_plan(plan, updated_at=_T0)
+    hass.states.set("sensor.grid", "0")
+    hass.states.set("sensor.batt_charge", "0")
+    hass.states.set("sensor.batt_discharge", "2900")   # within the planned 3000 W
+    hass.states.set("sensor.evse_power", "7000")
+    target, source = await m._modulation_target_w(0, _T0)
+    assert target == 7000.0 and source == "plan", (target, source)
+
+
+async def _run_manager_target_battery_priority_corrects_only_excess_over_planned():
+    """Same DISCHARGE slot, but the battery is giving 800 W more than planned (forecast
+    too optimistic): only that excess (+ bias) comes off the device."""
+    m, hass = _mod_mgr(
+        grid_power_sensor="sensor.grid",
+        battery_charge_power_sensor="sensor.batt_charge",
+        battery_discharge_power_sensor="sensor.batt_discharge",
+    )
+    plan = [DispatchInterval(
+        start=_T0 - timedelta(minutes=1), action=BatteryAction.DISCHARGE, power_w=3000.0,
+        import_rate=0.30, export_rate=0.20, deferrable_w=[7000.0],
+    )]
+    m.set_plan(plan, updated_at=_T0)
+    hass.states.set("sensor.grid", "0")
+    hass.states.set("sensor.batt_charge", "0")
+    hass.states.set("sensor.batt_discharge", "3800")
+    hass.states.set("sensor.evse_power", "7000")
+    target, source = await m._modulation_target_w(0, _T0)
+    assert target == 6050.0 and source == "battery_priority", (target, source)  # 7000-800-150
+
+
+async def _run_manager_target_battery_priority_grace_after_override_cleared():
+    """2026-12-20: right after Force On -> Auto the smoothed discharge still reflects the
+    override's own forced draw. During the grace window battery priority must not act on
+    it; after the window it applies again."""
+    m, hass = _mod_mgr(
+        grid_power_sensor="sensor.grid",
+        battery_charge_power_sensor="sensor.batt_charge",
+        battery_discharge_power_sensor="sensor.batt_discharge",
+    )
+    m.set_plan(_plan(export_rate=0.20, dev_w=3600.0), updated_at=_T0)
+    hass.states.set("sensor.grid", "0")
+    hass.states.set("sensor.batt_charge", "0")
+    hass.states.set("sensor.batt_discharge", "4000")  # funded by the override's 7.7 kW
+    hass.states.set("sensor.evse_power", "7680")
+    m._battery_priority_grace_until[0] = _T0 + timedelta(seconds=180)
+    target, source = await m._modulation_target_w(0, _T0)
+    assert target == 3600.0 and source == "plan", (target, source)
+    target, source = await m._modulation_target_w(0, _T0 + timedelta(seconds=181))
+    assert (target, source) == (0.0, "off"), (target, source)   # 3600-4000-150 < 0
+    assert 0 not in m._battery_priority_grace_until
+
+
 async def _run_manager_target_battery_priority_ignores_greedy_toggle():
     """The correction is a priority/safety rule, not an opportunistic add-on — it must
     still apply even with Greedy Consumption switched off for this device."""
@@ -2239,6 +2306,9 @@ if __name__ == "__main__":
         ("manager_target_free_import", lambda: _run_async(_run_manager_target_free_import_takes_cap)),
         ("surplus_masked_by_battery_discharge", lambda: _run_async(_run_manager_target_surplus_masked_by_battery_discharge)),
         ("battery_priority_below_plan", lambda: _run_async(_run_manager_target_battery_priority_below_plan)),
+        ("battery_priority_planned_discharge_not_corrected", lambda: _run_async(_run_manager_target_battery_priority_planned_discharge_not_corrected)),
+        ("battery_priority_corrects_only_excess_over_planned", lambda: _run_async(_run_manager_target_battery_priority_corrects_only_excess_over_planned)),
+        ("battery_priority_grace_after_override_cleared", lambda: _run_async(_run_manager_target_battery_priority_grace_after_override_cleared)),
         ("battery_priority_ignores_greedy_toggle", lambda: _run_async(_run_manager_target_battery_priority_ignores_greedy_toggle)),
         ("battery_priority_bias_small_discharge", lambda: _run_async(_run_manager_target_battery_priority_bias_applied_even_for_small_discharge)),
         ("battery_priority_bias_floors_at_zero", lambda: _run_async(_run_manager_target_battery_priority_bias_floors_at_zero)),
