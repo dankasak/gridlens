@@ -1644,20 +1644,19 @@ class BatteryOptimizer:
                     for t in _solar_first_slot_order(True, by_day[d], surplus, demand)
                 ]
                 day_rank = {d: k for k, d in enumerate(sorted(by_day))}
-                # The earlier-day credit is earned only in proportion to how much of
-                # the device's rating the slot's OWN solar surplus covers: a dark slot
-                # ranks behind every fully-sunny slot of every day, a weak-sun slot
-                # nearly so. Otherwise a car window closing before (or just after)
-                # sunrise had the house battery discharged into the car to grab
-                # "today's" bonus (~1.4 kWh pre-dawn in the test rig) — the 2026-11-12
-                # shape. Still ≤ n_days × 0.002, under bonus_value, so genuinely free
-                # dark-hour import can still be soaked.
+                # Only SUNNY slots earn the earlier-day credit (owner's call 2026-12-20:
+                # drawing the house battery into the car is fine once the sun is up on a
+                # big-surplus day). A slot with no solar surplus ranks behind every sunny
+                # slot of every day, so a window closing before sunrise never drains the
+                # house battery into the car pre-dawn (~1.4 kWh in the test rig) — the
+                # 2026-11-12 shape. A coverage-scaled version (credit ∝ surplus/rating)
+                # shipped briefly in cf571f2 by mistake: it priced today's part-sun
+                # morning slots ABOVE tomorrow's, deferring the block again.
                 n_rank = len(day_rank)
-                rank_day = {}
-                for d, ts in by_day.items():
-                    for t in ts:
-                        cover = min(1.0, surplus.get(t, 0.0) / demand) if demand > 0 else 0.0
-                        rank_day[t] = day_rank[d] * cover + n_rank * (1.0 - cover)
+                rank_day = {
+                    t: (day_rank[d] if surplus.get(t, 0.0) > 1e-6 else n_rank)
+                    for d, ts in by_day.items() for t in ts
+                }
                 step = _CHARGE_TIMING_TIE_BREAK_MAGNITUDE / (len(order) - 1)
                 for r, t in enumerate(order):
                     c_obj[idx + t] += step * r + _BONUS_LATER_DAY_PENALTY * rank_day[t]

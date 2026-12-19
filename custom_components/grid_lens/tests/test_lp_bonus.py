@@ -37,6 +37,8 @@ What's covered:
  13. ...even when the device's window closes BEFORE today's spill starts (the live
      2026-12-20 shape): soc_reward alone used to push the whole block to tomorrow.
  14. ...but never by draining the house battery into the device before sunrise.
+ 15. Part-sun morning slots earn the full earlier-day credit: today's in-window sun
+     goes to the device rather than being exported later while tomorrow takes the rest.
 
 Run:  python3 test_lp_bonus.py
 """
@@ -302,6 +304,17 @@ def test_bonus_no_predawn_battery_drain():
     b = _bonus(_closing_window_solve(6))
     check("14. no pre-dawn bonus from the house battery", sum(b[:24]) < 0.05,
           f"day0={sum(b[:24]):.2f}")
+
+
+def test_part_sun_morning_counts_as_today():
+    """Live 2026-12-20 after cf571f2: a coverage-scaled day credit priced today's
+    part-sun morning slots (surplus < the charger's rating) above tomorrow's full-sun
+    slot, so the car took only 7 kWh today (one slot) and deferred 6.3 to tomorrow while
+    today's morning sun was exported. Today-only, the same rig fits 10.9 kWh."""
+    b = _bonus(_closing_window_solve(11))
+    day0 = sum(b[:24])
+    check("15. most of today's in-window sun goes to the device", day0 > 10.0,
+          f"day0={day0:.2f} day1={sum(b[24:]):.2f}")
 
 
 if __name__ == "__main__":
